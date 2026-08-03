@@ -34,6 +34,7 @@ interface ViewportCanvasProps {
   broadcastSync: (full?: boolean) => void;
   onUndo: () => void;
   onRedo: () => void;
+  isUIHidden?: boolean;
 }
 
 export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
@@ -54,6 +55,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   broadcastSync,
   onUndo,
   onRedo,
+  isUIHidden = false,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -89,6 +91,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
   const panStartRef = useRef<THREE.Vector2>(new THREE.Vector2());
   const lastTapTimeRef = useRef(0);
+  const lastHitNodeRef = useRef<{ layerId: number; pointIdx: number } | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const [isRecordingState, setIsRecordingState] = useState(false);
@@ -97,19 +100,35 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   useEffect(() => {
     // Checker
     const chCvs = createCheckerboardCanvas();
-    checkerTextureRef.current = new THREE.CanvasTexture(chCvs);
+    const chTex = new THREE.CanvasTexture(chCvs);
+    chTex.wrapS = THREE.RepeatWrapping;
+    chTex.wrapT = THREE.RepeatWrapping;
+    checkerTextureRef.current = chTex;
 
     // SMPTE
     const smpteCvs = createSMPTEBarsCanvas();
-    generatorTexturesRef.current['smpte'] = new THREE.CanvasTexture(smpteCvs);
+    const smpteTex = new THREE.CanvasTexture(smpteCvs);
+    smpteTex.wrapS = THREE.RepeatWrapping;
+    smpteTex.wrapT = THREE.RepeatWrapping;
+    generatorTexturesRef.current['smpte'] = smpteTex;
 
     // Target
     const targetCvs = createTargetAlignmentCanvas();
-    generatorTexturesRef.current['target'] = new THREE.CanvasTexture(targetCvs);
+    const targetTex = new THREE.CanvasTexture(targetCvs);
+    targetTex.wrapS = THREE.RepeatWrapping;
+    targetTex.wrapT = THREE.RepeatWrapping;
+    generatorTexturesRef.current['target'] = targetTex;
 
     // Cyber
     const cyberCvs = createCyberPulseCanvas(0);
-    generatorTexturesRef.current['cyber'] = new THREE.CanvasTexture(cyberCvs);
+    const cyberTex = new THREE.CanvasTexture(cyberCvs);
+    cyberTex.wrapS = THREE.RepeatWrapping;
+    cyberTex.wrapT = THREE.RepeatWrapping;
+    generatorTexturesRef.current['cyber'] = cyberTex;
+
+    // Alias checkerboard keys
+    generatorTexturesRef.current['checkerboard'] = chTex;
+    generatorTexturesRef.current['checker'] = chTex;
 
     // Gizmo Icons
     const sCvs = document.createElement('canvas'); sCvs.width = 64; sCvs.height = 64;
@@ -126,6 +145,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     rCtx.fillText('↻', 32, 34);
     rotateIconTextureRef.current = new THREE.CanvasTexture(rCvs);
   }, []);
+
+  const mediaPoolRef = useRef<Record<string, MediaItem>>(mediaPool);
+  useEffect(() => {
+    mediaPoolRef.current = mediaPool;
+  }, [mediaPool]);
 
   // Initialize Three.js Scene
   useEffect(() => {
@@ -190,7 +214,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       }
 
       // Render & Play Video textures
-      (Object.values(mediaPool) as MediaItem[]).forEach((m) => {
+      (Object.values(mediaPoolRef.current) as MediaItem[]).forEach((m) => {
         if (m.type === 'video' && m.element && m.element instanceof HTMLVideoElement) {
           if (m.element.paused) {
             m.element.play().catch(() => {});
@@ -228,8 +252,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           vid.crossOrigin = 'anonymous';
           vid.loop = true;
           vid.muted = true;
+          vid.defaultMuted = true;
           vid.playsInline = true;
           vid.autoplay = true;
+          vid.setAttribute('muted', '');
+          vid.setAttribute('playsinline', '');
           vid.src = m.url;
           m.element = vid;
         }
@@ -239,10 +266,14 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         tex.magFilter = THREE.LinearFilter;
         tex.format = THREE.RGBAFormat;
         tex.colorSpace = THREE.SRGBColorSpace;
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
         m.texture = tex;
       } else if (m.type === 'image' && !m.texture && m.url) {
         const tex = new THREE.TextureLoader().load(m.url);
         tex.colorSpace = THREE.SRGBColorSpace;
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
         m.texture = tex;
       }
     });
@@ -263,8 +294,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       } else if (activeLayer && activeLayer.mediaId && mediaPool[activeLayer.mediaId]) {
         const m = mediaPool[activeLayer.mediaId];
         aspect = m.aspect || 1.0;
-        if (m.type === 'generator' && generatorTexturesRef.current[m.generatorType || '']) {
-          tex = generatorTexturesRef.current[m.generatorType || ''];
+        if (m.type === 'generator') {
+          const genKey = (m.generatorType || '').toLowerCase();
+          tex = generatorTexturesRef.current[genKey] || generatorTexturesRef.current['checkerboard'] || checkerTextureRef.current;
         } else if (m.texture) {
           tex = m.texture;
         }
@@ -272,9 +304,13 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
       if (tex) {
         inputBgMeshRef.current.material.map = tex;
+        inputBgMeshRef.current.material.color.setHex(0xffffff);
         inputBgMeshRef.current.scale.set(1, 1 / (aspect || 1), 1);
-        inputBgMeshRef.current.material.needsUpdate = true;
+      } else {
+        inputBgMeshRef.current.material.map = null;
+        inputBgMeshRef.current.material.color.setHex(0x111111);
       }
+      inputBgMeshRef.current.material.needsUpdate = true;
     } else {
       inputGroupRef.current.visible = false;
     }
@@ -315,8 +351,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           tex = checkerTextureRef.current;
         } else if (layer.mediaId && mediaPool[layer.mediaId]) {
           const m = mediaPool[layer.mediaId];
-          if (m.type === 'generator' && generatorTexturesRef.current[m.generatorType || '']) {
-            tex = generatorTexturesRef.current[m.generatorType || ''];
+          if (m.type === 'generator') {
+            const genKey = (m.generatorType || '').toLowerCase();
+            tex = generatorTexturesRef.current[genKey] || generatorTexturesRef.current['checkerboard'] || checkerTextureRef.current;
           } else if (m.texture) {
             tex = m.texture;
           }
@@ -324,7 +361,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
         mat = new THREE.MeshBasicMaterial({
           map: tex,
-          color: tex ? 0xffffff : 0x000000,
+          color: tex ? 0xffffff : 0x223344,
           side: THREE.DoubleSide,
           transparent: true,
           opacity: layer.opacity ?? 1.0,
@@ -349,9 +386,6 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       const uvAttr = geo.attributes.uv;
       const wVerts = segments + 1;
 
-      const bgW = 12;
-      const bgH = 12;
-
       for (let i = 0; i < posAttr.count; i++) {
         const ix = i % wVerts;
         const iy = Math.floor(i / wVerts);
@@ -362,17 +396,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         posAttr.setXYZ(i, basePos.x, basePos.y, 0);
 
         if (!layer.isMask) {
-          // UV mapping aligned with input source crop
-          const inNodes = layer.inPoints.map((p) => ({
-            pos: new THREE.Vector3().fromArray(p.pos),
-            h1: new THREE.Vector3().fromArray(p.h1),
-            h2: new THREE.Vector3().fromArray(p.h2),
-            type: p.type,
-            isCorner: p.isCorner,
-          }));
-          const inEdges = getEdges(inNodes);
-          const inBase = evalCoons(inEdges, u, v);
-          uvAttr.setXY(i, (inBase.x + bgW / 2) / bgW, (inBase.y + bgH / 2) / bgH);
+          uvAttr.setXY(i, u, v);
         }
       }
       posAttr.needsUpdate = true;
@@ -382,20 +406,28 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       if (mode === 'OUTPUT') {
         outputGroupRef.current.add(mesh);
       } else {
-        // Input mode overlay mesh
-        const inMat = new THREE.MeshBasicMaterial({
-          color: layer.isMask ? 0xff3366 : 0x00ffaa,
-          transparent: true,
-          opacity: 0.35,
-          side: THREE.DoubleSide,
-        });
-        const inMesh = new THREE.Mesh(geo, inMat);
-        inMesh.userData = { layerId: layer.id, type: 'body' };
-        inputGroupRef.current.add(inMesh);
+        // Input mode: Add actual textured mesh
+        inputGroupRef.current.add(mesh);
+
+        // Highlight tint overlay if active
+        if (isActive && shouldRenderGuides) {
+          const activeOverlayMat = new THREE.MeshBasicMaterial({
+            color: 0x00f0ff,
+            transparent: true,
+            opacity: 0.15,
+            side: THREE.DoubleSide,
+          });
+          const activeOverlayMesh = new THREE.Mesh(geo.clone(), activeOverlayMat);
+          activeOverlayMesh.position.z = mesh.position.z + 0.001;
+          activeOverlayMesh.userData = { layerId: layer.id, type: 'body' };
+          inputGroupRef.current.add(activeOverlayMesh);
+        }
       }
 
+      const shouldRenderGuides = showGuides && !isRecordingState && !isUIHidden;
+
       // Wireframes & Points (Only when showGuides is enabled)
-      if (showGuides) {
+      if (shouldRenderGuides) {
         // Perimeter Wire
         const wirePts: THREE.Vector3[] = [];
         const addWireEdge = (e: any) => {
@@ -445,51 +477,53 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             if (mode === 'OUTPUT') outputGroupRef.current.add(pMesh);
             else inputGroupRef.current.add(pMesh);
 
-            // Bezier Handles for corners, smooth points, or active nodes
-            const pPrev = pts[(pIdx - 1 + pts.length) % pts.length];
-            const pNext = pts[(pIdx + 1) % pts.length];
-            const pPrevPos = new THREE.Vector3().fromArray(pPrev.pos);
-            const pNextPos = new THREE.Vector3().fromArray(pNext.pos);
+            // Bezier Handles ONLY if node is set to curve/smooth
+            if (p.type === 'smooth') {
+              const pPrev = pts[(pIdx - 1 + pts.length) % pts.length];
+              const pNext = pts[(pIdx + 1) % pts.length];
+              const pPrevPos = new THREE.Vector3().fromArray(pPrev.pos);
+              const pNextPos = new THREE.Vector3().fromArray(pNext.pos);
 
-            let h1Vec: THREE.Vector3;
-            if (Math.abs(p.h1[0]) > 0.0001 || Math.abs(p.h1[1]) > 0.0001 || Math.abs(p.h1[2]) > 0.0001) {
-              h1Vec = new THREE.Vector3().fromArray(p.h1);
-            } else {
-              h1Vec = pPrevPos.clone().sub(pPos).multiplyScalar(1 / 3);
-            }
+              let h1Vec: THREE.Vector3;
+              if (Math.abs(p.h1[0]) > 0.0001 || Math.abs(p.h1[1]) > 0.0001 || Math.abs(p.h1[2]) > 0.0001) {
+                h1Vec = new THREE.Vector3().fromArray(p.h1);
+              } else {
+                h1Vec = pPrevPos.clone().sub(pPos).multiplyScalar(1 / 3);
+              }
 
-            let h2Vec: THREE.Vector3;
-            if (Math.abs(p.h2[0]) > 0.0001 || Math.abs(p.h2[1]) > 0.0001 || Math.abs(p.h2[2]) > 0.0001) {
-              h2Vec = new THREE.Vector3().fromArray(p.h2);
-            } else {
-              h2Vec = pNextPos.clone().sub(pPos).multiplyScalar(1 / 3);
-            }
+              let h2Vec: THREE.Vector3;
+              if (Math.abs(p.h2[0]) > 0.0001 || Math.abs(p.h2[1]) > 0.0001 || Math.abs(p.h2[2]) > 0.0001) {
+                h2Vec = new THREE.Vector3().fromArray(p.h2);
+              } else {
+                h2Vec = pNextPos.clone().sub(pPos).multiplyScalar(1 / 3);
+              }
 
-            const h1Pos = pPos.clone().add(h1Vec);
-            const h2Pos = pPos.clone().add(h2Vec);
+              const h1Pos = pPos.clone().add(h1Vec);
+              const h2Pos = pPos.clone().add(h2Vec);
 
-            const hMat1 = new THREE.MeshBasicMaterial({ color: 0x00f0ff, depthTest: false });
-            const hMat2 = new THREE.MeshBasicMaterial({ color: 0xff00f0, depthTest: false });
+              const hMat1 = new THREE.MeshBasicMaterial({ color: 0x00f0ff, depthTest: false });
+              const hMat2 = new THREE.MeshBasicMaterial({ color: 0xff00f0, depthTest: false });
 
-            const c1 = new THREE.Mesh(new THREE.CircleGeometry(0.22, 16), hMat1);
-            c1.position.copy(h1Pos);
-            c1.userData = { layerId: layer.id, pointIdx: pIdx, part: 'ctrl1' };
-            c1.renderOrder = 1001;
+              const c1 = new THREE.Mesh(new THREE.CircleGeometry(0.22, 16), hMat1);
+              c1.position.copy(h1Pos);
+              c1.userData = { layerId: layer.id, pointIdx: pIdx, part: 'ctrl1' };
+              c1.renderOrder = 1001;
 
-            const c2 = new THREE.Mesh(new THREE.CircleGeometry(0.22, 16), hMat2);
-            c2.position.copy(h2Pos);
-            c2.userData = { layerId: layer.id, pointIdx: pIdx, part: 'ctrl2' };
-            c2.renderOrder = 1001;
+              const c2 = new THREE.Mesh(new THREE.CircleGeometry(0.22, 16), hMat2);
+              c2.position.copy(h2Pos);
+              c2.userData = { layerId: layer.id, pointIdx: pIdx, part: 'ctrl2' };
+              c2.renderOrder = 1001;
 
-            const lLineGeo = new THREE.BufferGeometry().setFromPoints([pPos, h1Pos, pPos, h2Pos]);
-            const lLineMat = new THREE.LineBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.75 });
-            const lLine = new THREE.LineSegments(lLineGeo, lLineMat);
-            lLine.renderOrder = 999;
+              const lLineGeo = new THREE.BufferGeometry().setFromPoints([pPos, h1Pos, pPos, h2Pos]);
+              const lLineMat = new THREE.LineBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.75 });
+              const lLine = new THREE.LineSegments(lLineGeo, lLineMat);
+              lLine.renderOrder = 999;
 
-            if (mode === 'OUTPUT') {
-              outputGroupRef.current.add(c1, c2, lLine);
-            } else {
-              inputGroupRef.current.add(c1, c2, lLine);
+              if (mode === 'OUTPUT') {
+                outputGroupRef.current.add(c1, c2, lLine);
+              } else {
+                inputGroupRef.current.add(c1, c2, lLine);
+              }
             }
           });
 
@@ -524,14 +558,41 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         }
       }
     });
-  }, [layers, activeLayerId, mode, showGuides, mediaPool, isCheckerActive]);
+  }, [layers, activeLayerId, mode, showGuides, mediaPool, isCheckerActive, isRecordingState, isUIHidden]);
 
   // Export Screenshot PNG
   useEffect(() => {
     exportImageTriggerRef.current = () => {
       if (!rendererRef.current || !sceneRef.current || !cameraRef.current) return;
+
+      const hiddenObjects: THREE.Object3D[] = [];
+      const hideGuidesInGroup = (group: THREE.Group) => {
+        group.children.forEach((child) => {
+          if (
+            child.userData?.part ||
+            child instanceof THREE.Line ||
+            child instanceof THREE.LineSegments ||
+            (child.userData?.type === 'body' && child !== group.children[0])
+          ) {
+            if (child.visible) {
+              child.visible = false;
+              hiddenObjects.push(child);
+            }
+          }
+        });
+      };
+
+      hideGuidesInGroup(outputGroupRef.current);
+      hideGuidesInGroup(inputGroupRef.current);
+
       rendererRef.current.render(sceneRef.current, cameraRef.current);
       const dataURL = rendererRef.current.domElement.toDataURL('image/png');
+
+      hiddenObjects.forEach((obj) => {
+        obj.visible = true;
+      });
+      rendererRef.current.render(sceneRef.current, cameraRef.current);
+
       const a = document.createElement('a');
       a.href = dataURL;
       a.download = `MR_Mapping_${Date.now()}.png`;
@@ -708,29 +769,31 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       pts.forEach((p, pIdx) => {
         const pPos = new THREE.Vector3().fromArray(p.pos);
 
-        const pPrev = pts[(pIdx - 1 + pts.length) % pts.length];
-        const pNext = pts[(pIdx + 1) % pts.length];
-        const pPrevPos = new THREE.Vector3().fromArray(pPrev.pos);
-        const pNextPos = new THREE.Vector3().fromArray(pNext.pos);
+        if (p.type === 'smooth') {
+          const pPrev = pts[(pIdx - 1 + pts.length) % pts.length];
+          const pNext = pts[(pIdx + 1) % pts.length];
+          const pPrevPos = new THREE.Vector3().fromArray(pPrev.pos);
+          const pNextPos = new THREE.Vector3().fromArray(pNext.pos);
 
-        const h1Vec = (Math.abs(p.h1[0]) > 0.0001 || Math.abs(p.h1[1]) > 0.0001 || Math.abs(p.h1[2]) > 0.0001)
-          ? new THREE.Vector3().fromArray(p.h1)
-          : pPrevPos.clone().sub(pPos).multiplyScalar(1 / 3);
+          const h1Vec = (Math.abs(p.h1[0]) > 0.0001 || Math.abs(p.h1[1]) > 0.0001 || Math.abs(p.h1[2]) > 0.0001)
+            ? new THREE.Vector3().fromArray(p.h1)
+            : pPrevPos.clone().sub(pPos).multiplyScalar(1 / 3);
 
-        const h2Vec = (Math.abs(p.h2[0]) > 0.0001 || Math.abs(p.h2[1]) > 0.0001 || Math.abs(p.h2[2]) > 0.0001)
-          ? new THREE.Vector3().fromArray(p.h2)
-          : pNextPos.clone().sub(pPos).multiplyScalar(1 / 3);
+          const h2Vec = (Math.abs(p.h2[0]) > 0.0001 || Math.abs(p.h2[1]) > 0.0001 || Math.abs(p.h2[2]) > 0.0001)
+            ? new THREE.Vector3().fromArray(p.h2)
+            : pNextPos.clone().sub(pPos).multiplyScalar(1 / 3);
 
-        const h1Pos = pPos.clone().add(h1Vec);
-        const h2Pos = pPos.clone().add(h2Vec);
+          const h1Pos = pPos.clone().add(h1Vec);
+          const h2Pos = pPos.clone().add(h2Vec);
 
-        const d1 = wp.distanceTo(h1Pos);
-        if (d1 < hitRadiusWorld && (!bestProximityHit || d1 < bestProximityHit.dist)) {
-          bestProximityHit = { layerId: activeLayer.id, pointIdx: pIdx, part: 'ctrl1', dist: d1 };
-        }
-        const d2 = wp.distanceTo(h2Pos);
-        if (d2 < hitRadiusWorld && (!bestProximityHit || d2 < bestProximityHit.dist)) {
-          bestProximityHit = { layerId: activeLayer.id, pointIdx: pIdx, part: 'ctrl2', dist: d2 };
+          const d1 = wp.distanceTo(h1Pos);
+          if (d1 < hitRadiusWorld && (!bestProximityHit || d1 < bestProximityHit.dist)) {
+            bestProximityHit = { layerId: activeLayer.id, pointIdx: pIdx, part: 'ctrl1', dist: d1 };
+          }
+          const d2 = wp.distanceTo(h2Pos);
+          if (d2 < hitRadiusWorld && (!bestProximityHit || d2 < bestProximityHit.dist)) {
+            bestProximityHit = { layerId: activeLayer.id, pointIdx: pIdx, part: 'ctrl2', dist: d2 };
+          }
         }
 
         const dNode = wp.distanceTo(pPos);
@@ -755,18 +818,35 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       });
     }
 
+    const now = Date.now();
+    const isDoubleTap = now - lastTapTimeRef.current < 300;
+
     if (bestProximityHit) {
       const hit = bestProximityHit as { layerId: number; pointIdx: number; part: string; dist: number };
       if (hit.layerId !== activeLayerId) {
         setActiveLayerId(hit.layerId);
       }
 
-      dragLayerIdRef.current = hit.layerId;
-      isDraggingRef.current = true;
-      dragPartRef.current = hit.part;
-      previousWorldPosRef.current.copy(wp);
-
       if (hit.part === 'node') {
+        const isNodeDoubleTap =
+          isDoubleTap &&
+          lastHitNodeRef.current !== null &&
+          lastHitNodeRef.current.layerId === hit.layerId &&
+          lastHitNodeRef.current.pointIdx === hit.pointIdx;
+
+        lastTapTimeRef.current = now;
+        lastHitNodeRef.current = { layerId: hit.layerId, pointIdx: hit.pointIdx };
+
+        if (isNodeDoubleTap) {
+          toggleNodeTypeAtIndex(hit.layerId, hit.pointIdx);
+          return;
+        }
+
+        dragLayerIdRef.current = hit.layerId;
+        isDraggingRef.current = true;
+        dragPartRef.current = hit.part;
+        previousWorldPosRef.current.copy(wp);
+
         const ptIdx = hit.pointIdx;
         if (isMultiSelect) {
           if (!selectedNodesRef.current.includes(ptIdx)) {
@@ -785,7 +865,15 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             y: ((-proj.y + 1) / 2) * rect.height,
           });
         }
-      } else if (hit.part === 'ctrl1' || hit.part === 'ctrl2') {
+        return;
+      }
+
+      dragLayerIdRef.current = hit.layerId;
+      isDraggingRef.current = true;
+      dragPartRef.current = hit.part;
+      previousWorldPosRef.current.copy(wp);
+
+      if (hit.part === 'ctrl1' || hit.part === 'ctrl2') {
         selectedNodesRef.current = [hit.pointIdx];
         setSelectedPointIndex(hit.pointIdx);
       }
@@ -799,8 +887,6 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     const targetGroup = mode === 'OUTPUT' ? outputGroupRef.current : inputGroupRef.current;
     const hits = raycaster.intersectObjects(targetGroup.children, true);
 
-    const now = Date.now();
-    const isDoubleTap = now - lastTapTimeRef.current < 300;
     lastTapTimeRef.current = now;
 
     if (hits.length > 0) {
@@ -932,14 +1018,16 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           const currentPos = new THREE.Vector3().fromArray(primaryNode.pos);
           const targetPos = currentPos.clone().add(delta);
 
-          let snapRadius = 0.25 / (cameraRef.current?.zoom || 1.0);
+          let snapRadius = 0.45 / (cameraRef.current?.zoom || 1.0);
           let snappedPos: THREE.Vector3 | null = null;
 
-          // Check snapping to other layers' nodes
+          // Check snapping to points of all visible layers (and other points on same layer)
           layers.forEach((ly) => {
-            if (ly.id === activeLayer.id || ly.visible === false) return;
+            if (ly.visible === false) return;
             const pts = mode === 'OUTPUT' ? ly.outPoints : ly.inPoints;
-            pts.forEach((otherP) => {
+            pts.forEach((otherP, otherIdx) => {
+              if (ly.id === activeLayer.id && selectedNodesRef.current.includes(otherIdx)) return;
+
               const otherPos = new THREE.Vector3().fromArray(otherP.pos);
               const dist = targetPos.distanceTo(otherPos);
               if (dist < snapRadius) {
@@ -1126,6 +1214,48 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
   const handlePointerUp = () => {
     if (isDraggingRef.current) {
+      if (dragPartRef.current === 'node' && selectedNodesRef.current.length > 0) {
+        const primaryIdx = selectedNodesRef.current[0];
+        const activeLayer = layers.find((l) => l.id === dragLayerIdRef.current);
+        if (activeLayer) {
+          const targetPts = mode === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
+          const primaryNode = targetPts[primaryIdx];
+          if (primaryNode && targetPts.length > 3) {
+            const pPos = new THREE.Vector3().fromArray(primaryNode.pos);
+            let closeIdx: number | null = null;
+            const threshold = 0.5 / (cameraRef.current?.zoom || 1.0);
+
+            targetPts.forEach((otherP, otherIdx) => {
+              if (otherIdx === primaryIdx) return;
+              const otherPos = new THREE.Vector3().fromArray(otherP.pos);
+              if (pPos.distanceTo(otherPos) < threshold) {
+                closeIdx = otherIdx;
+              }
+            });
+
+            if (closeIdx !== null) {
+              // Point dragged near another point in the same shape -> auto-delete / merge point!
+              const newLayers = layers.map((ly) => {
+                if (ly.id === activeLayer.id) {
+                  const outPts = [...ly.outPoints];
+                  const inPts = [...ly.inPoints];
+                  outPts.splice(primaryIdx, 1);
+                  inPts.splice(primaryIdx, 1);
+                  return { ...ly, outPoints: outPts, inPoints: inPts };
+                }
+                return ly;
+              });
+              setSelectedPointIndex(null);
+              setSelectedPointPos(null);
+              selectedNodesRef.current = [];
+              updateLayers(newLayers);
+              onHistoryChange();
+              broadcastSync(true);
+            }
+          }
+        }
+      }
+
       isDraggingRef.current = false;
       dragPartRef.current = null;
       onHistoryChange();
@@ -1142,23 +1272,36 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         : activeLayer.inPoints[selectedPointIndex]
       : null;
 
-  const handleToggleNodeType = () => {
-    if (!activeLayer || selectedPointIndex === null) return;
+  const toggleNodeTypeAtIndex = (targetLayerId: number, pointIndex: number) => {
+    const targetLayer = layers.find((l) => l.id === targetLayerId);
+    if (!targetLayer) return;
 
     const newLayers = layers.map((ly) => {
-      if (ly.id === activeLayer.id) {
+      if (ly.id === targetLayerId) {
         const outPts = [...ly.outPoints];
         const inPts = [...ly.inPoints];
 
         const targetPts = mode === 'OUTPUT' ? outPts : inPts;
-        const curType = targetPts[selectedPointIndex].type;
+        const curType = targetPts[pointIndex].type;
         const newType = curType === 'linear' ? 'smooth' : 'linear';
 
-        targetPts[selectedPointIndex] = {
-          ...targetPts[selectedPointIndex],
+        const pts = targetPts;
+        const pIdx = pointIndex;
+        const p = pts[pIdx];
+        const pPos = new THREE.Vector3().fromArray(p.pos);
+        const pPrev = pts[(pIdx - 1 + pts.length) % pts.length];
+        const pNext = pts[(pIdx + 1) % pts.length];
+        const pPrevPos = new THREE.Vector3().fromArray(pPrev.pos);
+        const pNextPos = new THREE.Vector3().fromArray(pNext.pos);
+
+        const defaultH1 = pPrevPos.clone().sub(pPos).multiplyScalar(1 / 3).toArray() as [number, number, number];
+        const defaultH2 = pNextPos.clone().sub(pPos).multiplyScalar(1 / 3).toArray() as [number, number, number];
+
+        targetPts[pointIndex] = {
+          ...targetPts[pointIndex],
           type: newType,
-          h1: newType === 'smooth' ? [-2, 0, 0] : [0, 0, 0],
-          h2: newType === 'smooth' ? [2, 0, 0] : [0, 0, 0],
+          h1: newType === 'smooth' ? defaultH1 : [0, 0, 0],
+          h2: newType === 'smooth' ? defaultH2 : [0, 0, 0],
         };
 
         return { ...ly, outPoints: outPts, inPoints: inPts };
@@ -1173,7 +1316,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
   const handleDeleteNode = () => {
     if (!activeLayer || selectedPointIndex === null) return;
-    if (activeNode?.isCorner) return;
+    const targetPts = mode === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
+    if (targetPts.length <= 3) {
+      alert('Shape must have at least 3 points.');
+      return;
+    }
 
     const newLayers = layers.map((ly) => {
       if (ly.id === activeLayer.id) {
@@ -1232,36 +1379,38 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       className="w-full h-full bg-[#0A0A0A] relative overflow-hidden select-none cursor-crosshair"
     >
       {/* Floating Zoom & Helper Toolbar */}
-      <div className="absolute bottom-4 right-4 z-50 flex items-center gap-1.5 bg-[#141414]/90 backdrop-blur-md border border-[#333] p-1.5 rounded-lg shadow-xl text-xs font-mono text-white">
-        <button
-          onClick={handleZoomIn}
-          className="p-1.5 bg-[#1A1A1A] hover:bg-[#00F0FF]/20 text-[#00F0FF] rounded border border-[#333] hover:border-[#00F0FF] font-bold cursor-pointer transition"
-          title="Zoom In (or use Mouse Wheel)"
-        >
-          +
-        </button>
-        <button
-          onClick={handleZoomOut}
-          className="p-1.5 bg-[#1A1A1A] hover:bg-[#00F0FF]/20 text-[#00F0FF] rounded border border-[#333] hover:border-[#00F0FF] font-bold cursor-pointer transition"
-          title="Zoom Out (or use Mouse Wheel)"
-        >
-          -
-        </button>
-        <button
-          onClick={handleResetZoom}
-          className="px-2 py-1.5 bg-[#1A1A1A] hover:bg-[#262626] text-[#888] hover:text-white rounded border border-[#333] text-[10px] font-medium cursor-pointer transition"
-          title="Reset Zoom & Pan Camera"
-        >
-          100%
-        </button>
-        <div className="h-4 w-[1px] bg-[#333] mx-1"></div>
-        <span className="text-[10px] text-[#666] hidden sm:inline">
-          ARROWS: NUDGE | SHIFT: FAST | ALT: FINE
-        </span>
-      </div>
+      {!isUIHidden && (
+        <div className="absolute bottom-4 right-4 z-50 flex items-center gap-1.5 bg-[#141414]/90 backdrop-blur-md border border-[#333] p-1.5 rounded-lg shadow-xl text-xs font-mono text-white">
+          <button
+            onClick={handleZoomIn}
+            className="p-1.5 bg-[#1A1A1A] hover:bg-[#00F0FF]/20 text-[#00F0FF] rounded border border-[#333] hover:border-[#00F0FF] font-bold cursor-pointer transition"
+            title="Zoom In (or use Mouse Wheel)"
+          >
+            +
+          </button>
+          <button
+            onClick={handleZoomOut}
+            className="p-1.5 bg-[#1A1A1A] hover:bg-[#00F0FF]/20 text-[#00F0FF] rounded border border-[#333] hover:border-[#00F0FF] font-bold cursor-pointer transition"
+            title="Zoom Out (or use Mouse Wheel)"
+          >
+            -
+          </button>
+          <button
+            onClick={handleResetZoom}
+            className="px-2 py-1.5 bg-[#1A1A1A] hover:bg-[#262626] text-[#888] hover:text-white rounded border border-[#333] text-[10px] font-medium cursor-pointer transition"
+            title="Reset Zoom & Pan Camera"
+          >
+            100%
+          </button>
+          <div className="h-4 w-[1px] bg-[#333] mx-1"></div>
+          <span className="text-[10px] text-[#666] hidden sm:inline">
+            ARROWS: NUDGE | SHIFT: FAST | ALT: FINE
+          </span>
+        </div>
+      )}
 
       {/* Floating Node Editor Popover */}
-      {selectedPointPos && activeNode && showGuides && (
+      {selectedPointPos && activeNode && showGuides && !isUIHidden && (
         <FloatingNodeMenu
           visible={true}
           x={selectedPointPos.x}
@@ -1269,10 +1418,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           nodeType={activeNode.type}
           isCorner={activeNode.isCorner}
           nodePos={activeNode.pos}
-          onToggleType={handleToggleNodeType}
           onDelete={handleDeleteNode}
-          onResetHandles={handleResetHandles}
-          onNudgePoint={handleNudgePoint}
         />
       )}
     </div>

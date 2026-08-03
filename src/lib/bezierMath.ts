@@ -26,19 +26,19 @@ export interface NodeLike {
   pos: THREE.Vector3;
   h1: THREE.Vector3;
   h2: THREE.Vector3;
-  type: 'linear' | 'smooth';
-  isCorner: boolean;
+  type?: 'linear' | 'smooth';
+  isCorner?: boolean;
 }
 
 export function getEffectiveH2(n0: NodeLike, n1: NodeLike): THREE.Vector3 {
-  if (n0.h2.lengthSq() > 0.000001) {
+  if (n0.type === 'smooth' && n0.h2 && n0.h2.lengthSq() > 0.000001) {
     return n0.h2.clone();
   }
   return n1.pos.clone().sub(n0.pos).multiplyScalar(1 / 3);
 }
 
 export function getEffectiveH1(n1: NodeLike, n0: NodeLike): THREE.Vector3 {
-  if (n1.h1.lengthSq() > 0.000001) {
+  if (n1.type === 'smooth' && n1.h1 && n1.h1.lengthSq() > 0.000001) {
     return n1.h1.clone();
   }
   return n0.pos.clone().sub(n1.pos).multiplyScalar(1 / 3);

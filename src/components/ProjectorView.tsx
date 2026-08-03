@@ -3,7 +3,12 @@ import * as THREE from 'three';
 import { LayerData, ProjectData, MediaItem } from '../types';
 import { evalCoons, evalEdgeBezier, getEdges, NodeLike } from '../lib/bezierMath';
 import { DB } from '../lib/indexedDB';
-import { createCheckerboardCanvas } from '../lib/generators';
+import {
+  createCheckerboardCanvas,
+  createSMPTEBarsCanvas,
+  createTargetAlignmentCanvas,
+  createCyberPulseCanvas,
+} from '../lib/generators';
 
 export const ProjectorView: React.FC = () => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -13,7 +18,32 @@ export const ProjectorView: React.FC = () => {
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.OrthographicCamera | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
-  const layersMapRef = useRef<Map<number, { mesh: THREE.Mesh; geometry: THREE.PlaneGeometry; material: THREE.MeshBasicMaterial }>>(new Map());
+  const generatorTexturesRef = useRef<Record<string, THREE.CanvasTexture>>({});
+
+  const mediaPoolRef = useRef<Record<string, MediaItem>>(mediaPool);
+  useEffect(() => {
+    mediaPoolRef.current = mediaPool;
+  }, [mediaPool]);
+
+  // Generator textures initialization
+  useEffect(() => {
+    const chTex = new THREE.CanvasTexture(createCheckerboardCanvas());
+    chTex.wrapS = THREE.RepeatWrapping; chTex.wrapT = THREE.RepeatWrapping;
+    generatorTexturesRef.current['checkerboard'] = chTex;
+    generatorTexturesRef.current['checker'] = chTex;
+
+    const smpteTex = new THREE.CanvasTexture(createSMPTEBarsCanvas());
+    smpteTex.wrapS = THREE.RepeatWrapping; smpteTex.wrapT = THREE.RepeatWrapping;
+    generatorTexturesRef.current['smpte'] = smpteTex;
+
+    const targetTex = new THREE.CanvasTexture(createTargetAlignmentCanvas());
+    targetTex.wrapS = THREE.RepeatWrapping; targetTex.wrapT = THREE.RepeatWrapping;
+    generatorTexturesRef.current['target'] = targetTex;
+
+    const cyberTex = new THREE.CanvasTexture(createCyberPulseCanvas(0));
+    cyberTex.wrapS = THREE.RepeatWrapping; cyberTex.wrapT = THREE.RepeatWrapping;
+    generatorTexturesRef.current['cyber'] = cyberTex;
+  }, []);
 
   // Load project state initially
   useEffect(() => {
@@ -36,7 +66,7 @@ export const ProjectorView: React.FC = () => {
         }
       } else if (msg.type === 'playback_states') {
         msg.states.forEach((s: any) => {
-          const m = mediaPool[s.id];
+          const m = mediaPoolRef.current[s.id];
           if (m && m.element && m.element instanceof HTMLVideoElement) {
             m.element.muted = s.muted;
             if (s.paused && !m.element.paused) m.element.pause();
@@ -50,6 +80,87 @@ export const ProjectorView: React.FC = () => {
       channel.close();
     };
   }, []);
+
+  // Render & Rebuild Three.js Layer Objects when `layers` state changes
+  useEffect(() => {
+    if (!sceneRef.current) return;
+
+    // Clear previous dynamic meshes
+    while (sceneRef.current.children.length > 0) {
+      sceneRef.current.remove(sceneRef.current.children[0]);
+    }
+
+    const segments = 24;
+
+    layers.forEach((layer) => {
+      if (layer.visible === false) return;
+
+      const pts = layer.outPoints;
+      const geo = new THREE.PlaneGeometry(1, 1, segments, segments);
+
+      let mat: THREE.MeshBasicMaterial;
+      if (layer.isMask) {
+        mat = new THREE.MeshBasicMaterial({ color: 0x000000, side: THREE.DoubleSide });
+      } else {
+        let tex: THREE.Texture | null = null;
+        if (layer.mediaId && mediaPoolRef.current[layer.mediaId]) {
+          const m = mediaPoolRef.current[layer.mediaId];
+          if (m.type === 'generator' && generatorTexturesRef.current[m.generatorType || '']) {
+            tex = generatorTexturesRef.current[m.generatorType || ''];
+          } else if (m.texture) {
+            tex = m.texture;
+          }
+        }
+
+        mat = new THREE.MeshBasicMaterial({
+          map: tex,
+          color: tex ? 0xffffff : 0x000000,
+          side: THREE.DoubleSide,
+          transparent: true,
+          opacity: layer.opacity ?? 1.0,
+        });
+      }
+
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.z = (layer.isMask ? 5 : 0) + layer.id * 0.01;
+
+      const nodesLike = pts.map((p) => ({
+        pos: new THREE.Vector3().fromArray(p.pos),
+        h1: new THREE.Vector3().fromArray(p.h1),
+        h2: new THREE.Vector3().fromArray(p.h2),
+        type: p.type,
+        isCorner: p.isCorner,
+      }));
+
+      const edges = getEdges(nodesLike as NodeLike[]);
+      const posAttr = geo.attributes.position;
+      const uvAttr = geo.attributes.uv;
+      const wVerts = segments + 1;
+
+      for (let i = 0; i < posAttr.count; i++) {
+        const ix = i % wVerts;
+        const iy = Math.floor(i / wVerts);
+        const u = ix / segments;
+        const v = 1 - iy / segments;
+
+        const c1 = evalEdgeBezier(edges.E0, u);
+        const c2 = evalEdgeBezier(edges.E1, v);
+        const c3 = evalEdgeBezier(edges.E2, 1 - u);
+        const c4 = evalEdgeBezier(edges.E3, 1 - v);
+
+        const pt = evalCoons(u, v, c1, c2, c3, c4, nodesLike[0].pos, nodesLike[1].pos, nodesLike[2].pos, nodesLike[3].pos);
+        posAttr.setXYZ(i, pt.x, pt.y, pt.z);
+        if (!layer.isMask) {
+          uvAttr.setXY(i, u, v);
+        }
+      }
+
+      posAttr.needsUpdate = true;
+      uvAttr.needsUpdate = true;
+      geo.computeVertexNormals();
+      sceneRef.current.add(mesh);
+    });
+  }, [layers, mediaPool]);
 
   // Initialize Three.js Orthographic Renderer for Projector Screen
   useEffect(() => {
@@ -90,6 +201,19 @@ export const ProjectorView: React.FC = () => {
     let animId: number;
     const animate = () => {
       animId = requestAnimationFrame(animate);
+
+      // Update Video Textures
+      (Object.values(mediaPoolRef.current) as MediaItem[]).forEach((m) => {
+        if (m.type === 'video' && m.element && m.element instanceof HTMLVideoElement) {
+          if (m.element.paused) {
+            m.element.play().catch(() => {});
+          }
+          if (m.texture) {
+            m.texture.needsUpdate = true;
+          }
+        }
+      });
+
       renderer.render(scene, camera);
     };
     animate();

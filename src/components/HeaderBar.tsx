@@ -31,6 +31,8 @@ interface HeaderBarProps {
   onToggleSidebar: () => void;
   onUndo: () => void;
   onRedo: () => void;
+  isUIHidden?: boolean;
+  onToggleUIHidden?: () => void;
 }
 
 export const HeaderBar: React.FC<HeaderBarProps> = ({
@@ -50,6 +52,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   onToggleSidebar,
   onUndo,
   onRedo,
+  isUIHidden,
+  onToggleUIHidden,
 }) => {
   return (
     <>
@@ -65,14 +69,14 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         <button
           onClick={onUndo}
           className="p-2 rounded bg-[#1f1f1f] hover:bg-[#2a2a2a] text-[#d4d4d4] hover:text-[#00F0FF] border border-[#262626] transition cursor-pointer"
-          title="Undo (2-finger tap or Ctrl+Z)"
+          title="Undo (Ctrl+Z / Cmd+Z)"
         >
           <Undo2 className="w-4 h-4" />
         </button>
         <button
           onClick={onRedo}
           className="p-2 rounded bg-[#1f1f1f] hover:bg-[#2a2a2a] text-[#d4d4d4] hover:text-[#00F0FF] border border-[#262626] transition cursor-pointer"
-          title="Redo (3-finger tap or Ctrl+Y)"
+          title="Redo (Alt+Z / Ctrl+Shift+Z / Ctrl+Y)"
         >
           <Redo2 className="w-4 h-4" />
         </button>
@@ -186,6 +190,18 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
           {showGuides ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
           <span className="hidden md:inline">GUIDES</span>
         </button>
+
+        {/* Hide All UI Button */}
+        {onToggleUIHidden && (
+          <button
+            onClick={onToggleUIHidden}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-mono font-bold bg-[#141414] text-[#FF00F0] border-[#FF00F0]/60 hover:bg-[#FF00F0]/20 transition cursor-pointer"
+            title="Hide All Interface (Press 'H' or ESC to toggle)"
+          >
+            <EyeOff className="w-4 h-4 text-[#FF00F0]" />
+            <span className="hidden md:inline">HIDE UI</span>
+          </button>
+        )}
       </div>
     </>
   );

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import * as THREE from 'three';
+import { Eye } from 'lucide-react';
 import { AppMode, LayerData, MediaItem, ProjectData } from './types';
 import { ViewportCanvas } from './components/ViewportCanvas';
 import { HeaderBar } from './components/HeaderBar';
@@ -22,6 +23,7 @@ export default function App() {
   const [isMultiSelect, setIsMultiSelect] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [isRecording, setIsRecording] = useState(false);
+  const [isUIHidden, setIsUIHidden] = useState(false);
 
   // Layers & Media
   const [layers, setLayers] = useState<LayerData[]>([]);
@@ -29,6 +31,14 @@ export default function App() {
   const [layerCounter, setLayerCounter] = useState(1);
   const [mediaPool, setMediaPool] = useState<Record<string, MediaItem>>({});
   const [isCheckerActive, setIsCheckerActive] = useState(false);
+
+  // Synchronized state refs for history tracking
+  const layersRef = useRef(layers);
+  layersRef.current = layers;
+  const activeLayerIdRef = useRef(activeLayerId);
+  activeLayerIdRef.current = activeLayerId;
+  const layerCounterRef = useRef(layerCounter);
+  layerCounterRef.current = layerCounter;
 
   // Undo / Redo
   const historyStackRef = useRef<string[]>([]);
@@ -40,6 +50,59 @@ export default function App() {
 
   // Broadcast Channel
   const channelRef = useRef<BroadcastChannel | null>(null);
+
+  // Global Keyboard Shortcuts (H = toggle UI, ESC = show UI, Ctrl+Z = Undo, Alt+Z / Ctrl+Shift+Z = Redo)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        (e.target as HTMLElement)?.tagName === 'SELECT'
+      ) {
+        return;
+      }
+
+      const isCmdOrCtrl = e.ctrlKey || e.metaKey;
+
+      if (isCmdOrCtrl && (e.key === 'z' || e.key === 'Z')) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleRedo();
+        } else {
+          handleUndo();
+        }
+      } else if (e.altKey && (e.key === 'z' || e.key === 'Z')) {
+        // Alt + Z -> Redo
+        e.preventDefault();
+        handleRedo();
+      } else if (isCmdOrCtrl && (e.key === 'y' || e.key === 'Y')) {
+        // Ctrl + Y -> Redo
+        e.preventDefault();
+        handleRedo();
+      } else if (e.key === 'h' || e.key === 'H') {
+        if (!isCmdOrCtrl && !e.altKey) {
+          setIsUIHidden((prev) => !prev);
+        }
+      } else if (e.key === 'Escape' && isUIHidden) {
+        setIsUIHidden(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isUIHidden, layers]);
+
+  // Ensure initial state is saved in history stack
+  useEffect(() => {
+    if (layers.length > 0 && historyStackRef.current.length === 0) {
+      const data: ProjectData = {
+        version: '48.10',
+        layerCounter,
+        activeId: activeLayerId,
+        layers,
+      };
+      historyStackRef.current.push(JSON.stringify(data));
+    }
+  }, [layers, layerCounter, activeLayerId]);
 
   useEffect(() => {
     const channel = new BroadcastChannel('mr_mapping_sync_v48');
@@ -59,6 +122,23 @@ export default function App() {
           setLayerCounter(data.layerCounter);
           setLayers(data.layers);
           setActiveLayerId(data.activeId);
+
+          if (saved.files) {
+            const restoredMedia: Record<string, MediaItem> = {};
+            for (const [id, blob] of Object.entries(saved.files)) {
+              const url = URL.createObjectURL(blob);
+              const isVideo = blob.type.includes('video') || id.includes('video');
+              restoredMedia[id] = {
+                id,
+                name: `Saved ${isVideo ? 'Video' : 'Media'} (${id})`,
+                type: isVideo ? 'video' : 'image',
+                url,
+                aspect: 1,
+                blob,
+              };
+            }
+            setMediaPool(restoredMedia);
+          }
         } catch (err) {
           console.error('Error loading auto-save:', err);
           initDefaultLayer();
@@ -235,7 +315,7 @@ export default function App() {
 
   // Media Management
   const handleUploadMedia = async (file: File) => {
-    const isVideo = file.type.includes('video');
+    const isVideo = file.type.includes('video') || file.name.match(/\.(mp4|webm|ogv|mov|m4v)$/i);
     const url = URL.createObjectURL(file);
     const mediaId = `media_${Date.now()}`;
 
@@ -248,31 +328,36 @@ export default function App() {
       vid.autoplay = true;
       vid.src = url;
 
-      vid.onloadedmetadata = () => {
-        vid.play().catch(() => {});
+      const texture = new THREE.VideoTexture(vid);
+      texture.minFilter = THREE.LinearFilter;
+      texture.magFilter = THREE.LinearFilter;
+      texture.format = THREE.RGBAFormat;
+      texture.colorSpace = THREE.SRGBColorSpace;
 
-        const texture = new THREE.VideoTexture(vid);
-        texture.minFilter = THREE.LinearFilter;
-        texture.magFilter = THREE.LinearFilter;
-        texture.format = THREE.RGBAFormat;
-        texture.colorSpace = THREE.SRGBColorSpace;
-
-        const item: MediaItem = {
-          id: mediaId,
-          name: file.name,
-          type: 'video',
-          url,
-          aspect: vid.videoWidth / vid.videoHeight,
-          element: vid,
-          texture,
-          blob: file,
-        };
-
-        setMediaPool((prev) => ({ ...prev, [mediaId]: item }));
-        if (activeLayerId !== null) {
-          handleSetLayerMedia(activeLayerId, mediaId);
-        }
+      const item: MediaItem = {
+        id: mediaId,
+        name: file.name,
+        type: 'video',
+        url,
+        aspect: 1,
+        element: vid,
+        texture,
+        blob: file,
       };
+
+      vid.onloadedmetadata = () => {
+        if (vid.videoWidth && vid.videoHeight) {
+          item.aspect = vid.videoWidth / vid.videoHeight;
+        }
+        vid.play().catch(() => {});
+      };
+
+      vid.play().catch(() => {});
+
+      setMediaPool((prev) => ({ ...prev, [mediaId]: item }));
+      if (activeLayerId !== null) {
+        handleSetLayerMedia(activeLayerId, mediaId);
+      }
     } else {
       const img = new Image();
       img.onload = () => {
@@ -417,27 +502,43 @@ export default function App() {
     <div className="w-screen h-screen bg-black overflow-hidden relative select-none font-sans">
       {!hasStarted && <StartOverlay onStart={() => setHasStarted(true)} />}
 
-      <HeaderBar
-        mode={mode}
-        setMode={setMode}
-        showGuides={showGuides}
-        setShowGuides={setShowGuides}
-        isPanMode={isPanMode}
-        setIsPanMode={setIsPanMode}
-        isMultiSelect={isMultiSelect}
-        setIsMultiSelect={setIsMultiSelect}
-        isRecording={isRecording}
-        onToggleRecording={() => recordTriggerRef.current?.()}
-        onExportImage={() => exportImageTriggerRef.current?.()}
-        onOpenProjector={handleOpenProjector}
-        onToggleFullscreen={handleToggleFullscreen}
-        onToggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
-      />
+      {/* Restore UI Button when interface is hidden */}
+      {isUIHidden && (
+        <button
+          onClick={() => setIsUIHidden(false)}
+          className="fixed top-3 right-3 z-[9999] flex items-center gap-2 px-3 py-2 rounded-lg bg-[#141414]/95 text-[#00F0FF] border border-[#00F0FF] shadow-2xl hover:bg-[#00F0FF]/20 text-xs font-mono font-bold transition cursor-pointer"
+          title="Show Interface (Press 'H' or ESC)"
+        >
+          <Eye className="w-4 h-4 text-[#00F0FF]" />
+          <span>SHOW UI</span>
+        </button>
+      )}
+
+      {!isUIHidden && (
+        <HeaderBar
+          mode={mode}
+          setMode={setMode}
+          showGuides={showGuides}
+          setShowGuides={setShowGuides}
+          isPanMode={isPanMode}
+          setIsPanMode={setIsPanMode}
+          isMultiSelect={isMultiSelect}
+          setIsMultiSelect={setIsMultiSelect}
+          isRecording={isRecording}
+          onToggleRecording={() => recordTriggerRef.current?.()}
+          onExportImage={() => exportImageTriggerRef.current?.()}
+          onOpenProjector={handleOpenProjector}
+          onToggleFullscreen={handleToggleFullscreen}
+          onToggleSidebar={() => setIsSidebarOpen(!isSidebarOpen)}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          isUIHidden={isUIHidden}
+          onToggleUIHidden={() => setIsUIHidden(!isUIHidden)}
+        />
+      )}
 
       <Sidebar
-        isOpen={isSidebarOpen}
+        isOpen={!isUIHidden && isSidebarOpen}
         mode={mode}
         setMode={setMode}
         layers={layers}
@@ -483,6 +584,7 @@ export default function App() {
           broadcastSync={broadcastSync}
           onUndo={handleUndo}
           onRedo={handleRedo}
+          isUIHidden={isUIHidden}
         />
       </div>
     </div>
