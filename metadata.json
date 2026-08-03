@@ -1,0 +1,6 @@
+{
+  "name": "MR Mapping Pro",
+  "description": "Professional WebGL Projection Mapping Tool for multi-surface warp, curved mesh Coons patch, video media pool, presentation cast mode, and live mapping.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
