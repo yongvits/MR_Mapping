@@ -21,7 +21,7 @@ export const StartOverlay: React.FC<StartOverlayProps> = ({ onStart }) => {
             WebGL Projection Mapping Studio
           </p>
           <h1 className="text-2xl font-bold tracking-tight text-[#F1F5F9] text-balance">
-            MR Mapping Pro <span className="text-sm text-[#06B6D4]">v2.1</span>
+            MR Mapping Pro <span className="text-sm text-[#06B6D4]">v2.2</span>
           </h1>
           <p className="text-sm text-[#94A3B8] leading-relaxed">
             ดัดพื้นผิวหลายเลเยอร์ด้วย Coons Patch รองรับวิดีโอ ภาพ แพตเทิร์นทดสอบ จอโปรเจกเตอร์แยก และการควบคุมแบบสัมผัส

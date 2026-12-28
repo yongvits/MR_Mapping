@@ -7,6 +7,8 @@ import {
   Link2,
   Maximize2,
   Menu,
+  Plus,
+  Square,
   Redo2,
   Tv,
   Undo2,
@@ -16,6 +18,7 @@ import { AppMode } from '../types';
 
 interface HeaderBarProps {
   sidebarOpen: boolean;
+  onAddLayer: (isMask: boolean) => void;
   mode: AppMode;
   setMode: (mode: AppMode) => void;
   showGuides: boolean;
@@ -40,6 +43,7 @@ interface HeaderBarProps {
 export const HeaderBar: React.FC<HeaderBarProps> = ({
   mode,
   sidebarOpen,
+  onAddLayer,
   setMode,
   showGuides,
   setShowGuides,
@@ -60,7 +64,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   onHideUI,
 }) => {
   return (
-    <header className={`fixed top-0 left-0 right-0 z-30 flex items-center justify-between gap-2 p-2.5 sm:p-3 pointer-events-none ${sidebarOpen ? "min-[1150px]:left-[310px]" : ""}`}>
+    <header className={`fixed top-0 left-0 right-0 z-30 flex flex-wrap items-center justify-start min-[1150px]:justify-between gap-1.5 p-2 sm:p-3 pointer-events-none ${sidebarOpen ? "min-[1150px]:left-[310px]" : ""}`}>
       {/* Zone 1: Drawer Toggle & History */}
       <div className="pointer-events-auto flex items-center gap-1 bg-[#111318] p-1 rounded-lg border border-[#262A35] shadow-xl shrink-0">
         <button
@@ -124,8 +128,17 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
         </button>
       </div>
 
+      {!sidebarOpen && <div className="min-[1150px]:hidden pointer-events-auto flex flex-wrap items-center gap-1.5">
+        <button onClick={() => onAddLayer(false)} className="min-h-[44px] px-3 flex items-center gap-1 rounded-lg bg-[#06B6D4] text-[#060709] text-xs font-bold shadow-xl whitespace-nowrap cursor-pointer">
+          <Plus className="w-4 h-4" /> Add Screen
+        </button>
+        <button onClick={() => onAddLayer(true)} className="min-h-[44px] px-3 flex items-center gap-1 rounded-lg bg-[#F43F5E] text-white text-xs font-bold shadow-xl whitespace-nowrap cursor-pointer">
+          <Square className="w-3.5 h-3.5" /> Add Mask
+        </button>
+      </div>}
+
       {/* Zone 3: Export, View & Canvas Tools */}
-      <div className="pointer-events-auto flex items-center gap-1 bg-[#111318] p-1 rounded-lg border border-[#262A35] shadow-xl shrink-0">
+      <div className="pointer-events-auto flex flex-wrap items-center gap-1 bg-[#111318] p-1 rounded-lg border border-[#262A35] shadow-xl max-w-full">
         <button
           onClick={onExportImage}
           className="min-h-[40px] px-2.5 flex items-center gap-1.5 rounded-md text-xs font-medium text-[#F1F5F9] hover:bg-[#181B22] hover:text-[#06B6D4] transition-colors cursor-pointer whitespace-nowrap shrink-0"
@@ -157,6 +170,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               ? 'bg-[#06B6D4] text-[#060709]'
               : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22]'
           }`}
+          aria-pressed={isPanMode}
           title="Pan canvas (or hold Spacebar)"
           aria-label="Pan mode"
         >
@@ -165,11 +179,12 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
         <button
           onClick={() => setIsMultiSelect(!isMultiSelect)}
-          className={`hidden md:flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md transition-colors cursor-pointer ${
+          className={`flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md transition-colors cursor-pointer ${
             isMultiSelect
               ? 'bg-[#06B6D4] text-[#060709]'
               : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22]'
           }`}
+          aria-pressed={isMultiSelect}
           title="Multi-select points"
           aria-label="Multi-select points"
         >
@@ -183,6 +198,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
               ? 'text-[#06B6D4] bg-[#06B6D4]/12'
               : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22]'
           }`}
+          aria-label="Guides"
+          aria-pressed={showGuides}
           title="Toggle wireframes and points"
         >
           {showGuides ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
@@ -191,7 +208,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
         <button
           onClick={onOpenProjector}
-          className="hidden sm:flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md text-[#94A3B8] hover:text-[#06B6D4] hover:bg-[#181B22] transition-colors cursor-pointer"
+          className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md text-[#94A3B8] hover:text-[#06B6D4] hover:bg-[#181B22] transition-colors cursor-pointer"
           title="Open extended projector window"
           aria-label="Open projector window"
         >
@@ -200,7 +217,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
 
         <button
           onClick={onToggleFullscreen}
-          className="hidden md:flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22] transition-colors cursor-pointer"
+          className="flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22] transition-colors cursor-pointer"
           title="Toggle fullscreen"
           aria-label="Toggle fullscreen"
         >

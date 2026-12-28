@@ -25,6 +25,7 @@ import {
   ensureMediaTexture,
 } from '../lib/mediaUtils';
 import { createOutputCamera, outputBounds, fitOutputRect, rebuildCleanOutput } from '../lib/outputFrame';
+import { boundaryPoint, nearestBoundary, nearestSurfaceSnap } from '../lib/boundarySnap';
 import { FloatingNodeMenu } from './FloatingNodeMenu';
 
 interface ViewportCanvasProps {
@@ -114,6 +115,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const rotateIconTextureRef = useRef<THREE.CanvasTexture | null>(null);
 
   // Interactive UI state
+  const [selectedEdge, setSelectedEdge] = useState<{layerId:number;index:number}|null>(null);
+  const edgeDragRef = useRef<{indices:[number,number];t:number}|null>(null);
+  const rawDragRef=useRef<{anchor:THREE.Vector3;pointer:THREE.Vector3}|null>(null);
   const [selectedPointIndex, setSelectedPointIndex] = useState<number | null>(null);
   const [selectedPointPos, setSelectedPointPos] = useState<{ x: number; y: number } | null>(null);
   const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
@@ -166,11 +170,13 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
   // Clear selection when switching layers or modes if index out of bounds
   useEffect(() => {
+    if(isDraggingRef.current && dragLayerIdRef.current===activeLayerId)return;
     setSelectedPointIndex(null);
     setSelectedPointPos(null);
     selectedNodesRef.current = [];
     snapPreviewRef.current = null;
   }, [activeLayerId, mode]);
+  useEffect(()=>{setSelectedEdge(null);}, [mode]);
 
   // Recording elapsed timer
   useEffect(() => {
@@ -798,6 +804,15 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       }
     });
 
+    if (shouldRenderGuides && selectedEdge?.layerId===activeLayerId) {
+      const layer=layers.find(l=>l.id===selectedEdge.layerId);
+      const pts=layer && (mode==='OUTPUT'?layer.outPoints:layer.inPoints);
+      if(layer && layer.visible!==false && !layer.locked && pts && selectedEdge.index<pts.length){
+        const samples=Array.from({length:33},(_,i)=>boundaryPoint(pts,selectedEdge.index,i/32).setZ(11));
+        const line=new THREE.Line(new THREE.BufferGeometry().setFromPoints(samples),new THREE.LineBasicMaterial({color:0x22d3ee,depthTest:false}));
+        line.renderOrder=1090;guideGroupRef.current.add(line);
+      }
+    }
     // Snap / Merge visual indicator ring
     if (shouldRenderGuides && snapPreviewRef.current) {
       const invScale = Math.max(0.3, Math.min(2.0, 1 / zoom));
@@ -811,9 +826,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       const ring = new THREE.Mesh(ringGeo, ringMat);
       ring.position.set(pos[0], pos[1], 12);
       ring.renderOrder = 1100;
+      ring.userData.snapIndicator=true;
       guideGroupRef.current.add(ring);
     }
-  }, [layers, activeLayerId, mode, showGuides, resolveLayerTexture, isRecordingState, isUIHidden, zoomPercent, outputResolution.width, outputResolution.height]);
+  }, [layers, activeLayerId, mode, showGuides, resolveLayerTexture, isRecordingState, isUIHidden, zoomPercent, outputResolution.width, outputResolution.height, selectedEdge]);
 
   // Exact output pixels, independent of the editor camera, UI and current Input/Output mode.
   const makeCaptureRenderer = (resolution: OutputResolution) => {
@@ -1047,6 +1063,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     const wp = getWorldPos(ndc);
 
     if (isPanMode) {
+      setSelectedEdge(null);
       isDraggingRef.current = true;
       dragPartRef.current = 'pan';
       panStartRef.current.copy(ndc);
@@ -1068,6 +1085,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         (h) => h.object.userData?.part === 'scale' || h.object.userData?.part === 'rotate'
       );
       if (gizmo) {
+        setSelectedEdge(null);
         const part = gizmo.object.userData.part as string;
         const pts = modeRef.current === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
         const center = new THREE.Vector3();
@@ -1146,6 +1164,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     const isDoubleTap = now - lastTapTimeRef.current < 320;
 
     if (bestHit) {
+      setSelectedEdge(null);
       const hit = bestHit as { layerId: number; pointIdx: number; part: string; dist: number };
       if (hit.layerId !== activeLayerId) {
         setActiveLayerId(hit.layerId);
@@ -1184,6 +1203,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         const ly = latestLayersRef.current.find((l) => l.id === hit.layerId);
         const pts = ly ? (modeRef.current === 'OUTPUT' ? ly.outPoints : ly.inPoints) : null;
         if (pts && pts[ptIdx]) {
+          rawDragRef.current={anchor:new THREE.Vector3().fromArray(pts[selectedNodesRef.current[0]].pos),pointer:wp.clone()};
           const screenPos = projectPointToScreen(pts[ptIdx].pos);
           if (screenPos) setSelectedPointPos(screenPos);
         }
@@ -1282,11 +1302,38 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           return { ...ly, outPoints: outPts, inPoints: inPts };
         });
 
+        setSelectedEdge(null);
         updateLayers(newLayerData);
         onHistoryChange(newLayerData, true);
         broadcastSync(true, newLayerData);
         onNotify('Added new point (double-tap point to toggle Curve)', 'info');
         return;
+      }
+    }
+
+    // Direct edge drag translates its two endpoints, keeping the Bezier handles relative.
+    // Double-tap insertion above always takes precedence.
+    if(showGuides && !isUIHidden){
+      const edgeRadius=(isTouch?1.0:0.65)/zoom;
+      let hit:{layer:LayerData;edge:number;t:number;distance:number}|null=null;
+      const ordered=[...latestLayersRef.current].sort((a,b)=>Number(b.id===activeLayerId)-Number(a.id===activeLayerId));
+      for(const layer of ordered){
+        if(layer.locked||layer.visible===false)continue;
+        const points=modeRef.current==='OUTPUT'?layer.outPoints:layer.inPoints;
+        const near=nearestBoundary(points,wp);
+        if(near && near.distance<edgeRadius && (!hit||near.distance<hit.distance)){
+          hit={layer,edge:near.edge,t:near.t,distance:near.distance};
+        }
+      }
+      if(hit){
+        const pts=modeRef.current==='OUTPUT'?hit.layer.outPoints:hit.layer.inPoints;
+        edgeDragRef.current={indices:[hit.edge,(hit.edge+1)%pts.length],t:hit.t};
+        rawDragRef.current={anchor:boundaryPoint(pts,hit.edge,hit.t),pointer:wp.clone()};
+        setActiveLayerId(hit.layer.id);
+        setSelectedEdge({layerId:hit.layer.id,index:hit.edge});
+        selectedNodesRef.current=[];setSelectedPointIndex(null);setSelectedPointPos(null);
+        dragLayerIdRef.current=hit.layer.id;dragPartRef.current='edge';isDraggingRef.current=true;
+        didMutateDuringDragRef.current=false;previousWorldPosRef.current.copy(wp);return;
       }
     }
 
@@ -1298,6 +1345,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     const bodyHit = hits.find((h) => h.object.userData?.layerId !== undefined);
 
     if (bodyHit) {
+      setSelectedEdge(null);
       const hitLayerId = bodyHit.object.userData.layerId as number;
       const hitLayer = latestLayersRef.current.find((l) => l.id === hitLayerId);
       if (hitLayerId !== activeLayerId) {
@@ -1314,6 +1362,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     }
 
     // Click outside -> deselect point
+    setSelectedEdge(null);
     selectedNodesRef.current = [];
     setSelectedPointIndex(null);
     setSelectedPointPos(null);
@@ -1351,7 +1400,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         const primaryNode = targetPts[primaryIdx];
         if (primaryNode) {
           const currentPos = new THREE.Vector3().fromArray(primaryNode.pos);
-          const candidatePos = currentPos.clone().add(delta);
+          const raw=rawDragRef.current;
+          const candidatePos=raw?raw.anchor.clone().add(wp.clone().sub(raw.pointer)):currentPos.clone().add(delta);
+          delta=candidatePos.clone().sub(currentPos);
           const zoom = cameraRef.current?.zoom || 1.0;
 
           // Check merge proximity inside same shape first
@@ -1369,20 +1420,9 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
           // Check magnetic snapping to other layers' points
           if (!snapPreviewRef.current && snapEnabledRef.current) {
-            let bestSnapDist = 0.55 / zoom;
-            let snappedPos: THREE.Vector3 | null = null;
-            latestLayersRef.current.forEach((ly) => {
-              if (ly.visible === false || ly.id === activeLayer.id) return;
-              const pts = modeRef.current === 'OUTPUT' ? ly.outPoints : ly.inPoints;
-              pts.forEach((otherP) => {
-                const otherPos = new THREE.Vector3().fromArray(otherP.pos);
-                const d = candidatePos.distanceTo(otherPos);
-                if (d < bestSnapDist) {
-                  bestSnapDist = d;
-                  snappedPos = otherPos.clone();
-                }
-              });
-            });
+            const c=cameraRef.current;
+            const threshold=Math.max(0.65/zoom,c?12*(c.top-c.bottom)/(Math.max(containerSize.h,1)*zoom):0);
+            const snappedPos=nearestSurfaceSnap(latestLayersRef.current,modeRef.current,activeLayer.id,candidatePos,threshold);
             if (snappedPos) {
               const target = snappedPos as THREE.Vector3;
               delta = target.clone().sub(currentPos);
@@ -1418,6 +1458,35 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           if (sp) setSelectedPointPos(sp);
         }
       }
+    } else if (dragPartRef.current==='edge' && edgeDragRef.current) {
+      const {indices,t}=edgeDragRef.current;
+      const pts=modeRef.current==='OUTPUT'?activeLayer.outPoints:activeLayer.inPoints;
+      if(indices.some(i=>i>=pts.length))return;
+      const current=boundaryPoint(pts,indices[0],t);
+      const raw=rawDragRef.current;
+      const anchor=raw?raw.anchor.clone().add(wp.clone().sub(raw.pointer)):current.clone().add(delta);
+      delta=anchor.clone().sub(current);
+      if(snapEnabledRef.current){
+        const zoom=cameraRef.current?.zoom||1;
+        const c=cameraRef.current;
+        const threshold=Math.max(0.65/zoom,c?12*(c.top-c.bottom)/(Math.max(containerSize.h,1)*zoom):0);
+        const target=nearestSurfaceSnap(latestLayersRef.current,modeRef.current,activeLayer.id,anchor,threshold);
+        if(target){
+          delta.add(target.clone().sub(anchor));
+          snapPreviewRef.current={pos:[target.x,target.y,0],mode:'snap'};
+        }
+      }
+      const newLayers=latestLayersRef.current.map(ly=>{
+        if(ly.id!==activeLayer.id)return ly;
+        const updated=pts.map((p,i)=>{
+          if(!indices.includes(i))return p;
+          const v=new THREE.Vector3().fromArray(p.pos).add(delta);
+          return {...p,pos:[v.x,v.y,0] as [number,number,number]};
+        });
+        return modeRef.current==='OUTPUT'? {...ly,outPoints:updated}:{...ly,inPoints:updated};
+      });
+      didMutateDuringDragRef.current=true;previousWorldPosRef.current.copy(wp);
+      updateLayers(newLayers);broadcastSync(false,newLayers);
     } else if (dragPartRef.current === 'scale') {
       const currentDist = wp.distanceTo(centerPointRef.current);
       const scaleFactor = Math.max(0.1, currentDist / initialScaleDistRef.current);
@@ -1559,6 +1628,14 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     }
 
     snapPreviewRef.current = null;
+    edgeDragRef.current=null;
+    rawDragRef.current=null;
+    for(const obj of [...guideGroupRef.current.children]){
+      if(obj.userData.snapIndicator && obj instanceof THREE.Mesh){
+        guideGroupRef.current.remove(obj);obj.geometry.dispose();(obj.material as THREE.Material).dispose();
+      }
+    }
+    if(shouldPushHistory)lastTapTimeRef.current=0;
     isDraggingRef.current = false;
     dragPartRef.current = null;
     didMutateDuringDragRef.current = false;
@@ -1763,7 +1840,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         </div>
       )}
 
-      {!isUIHidden && mode==='OUTPUT' && <div className="absolute bottom-3 left-3 z-20 px-2.5 py-2 rounded-md bg-[#111318]/90 border border-[#262A35] text-[11px] font-mono text-[#94A3B8] pointer-events-none">OUTPUT {outputResolution.width} × {outputResolution.height}</div>}
+      {!isUIHidden && mode==='OUTPUT' && <div className="absolute bottom-[60px] sm:bottom-3 left-3 z-20 px-2.5 py-2 rounded-md bg-[#111318]/90 border border-[#262A35] text-[11px] font-mono text-[#94A3B8] pointer-events-none">OUTPUT {outputResolution.width} × {outputResolution.height}</div>}
       {/* Bottom-right compact zoom & snap bar */}
       {!isUIHidden && (
         <div
@@ -1778,10 +1855,12 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 ? 'bg-[#06B6D4]/20 text-[#06B6D4]'
                 : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22]'
             }`}
-            title="Toggle magnetic vertex snap"
+            aria-label="Snap"
+            aria-pressed={snapEnabled}
+            title="Snap vertices and edges to nearby surfaces"
           >
             <Magnet className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Snap</span>
+            <span>Snap {snapEnabled ? "ON" : "OFF"}</span>
           </button>
 
           <div className="w-px h-5 bg-[#262A35] mx-0.5" />

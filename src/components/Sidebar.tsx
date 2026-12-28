@@ -130,6 +130,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   return (
     <aside
       aria-label="Studio panel"
+      inert={!isOpen}
+      aria-hidden={!isOpen}
       className={`fixed top-0 left-0 h-full w-[310px] max-w-[88vw] bg-[#111318] border-r border-[#262A35] text-[#F1F5F9] z-40 flex flex-col transition-transform duration-200 ease-out shadow-2xl ${
         isOpen ? 'translate-x-0' : '-translate-x-full'
       }`}
@@ -138,7 +140,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       <div className="px-4 py-3.5 bg-[#111318] border-b border-[#262A35] flex items-center justify-between gap-2">
         <div className="min-w-0">
           <h1 className="text-sm font-bold tracking-tight text-[#F1F5F9] truncate">
-            MR Mapping Pro <span className="text-[10px] font-medium text-[#06B6D4]">v2.1</span>
+            MR Mapping Pro <span className="text-[10px] font-medium text-[#06B6D4]">v2.2</span>
           </h1>
           <p className="text-[11px] text-[#94A3B8] truncate">
             Projection Mapping Studio
@@ -180,26 +182,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </label>
       </div>
 
+      {/* Primary mapping actions remain visible even when the workspace scrolls. */}
+      <div className="shrink-0 p-3 grid grid-cols-2 gap-2 border-b border-[#262A35]">
+        <button onClick={() => onAddLayer(false)}
+          className="min-h-[44px] flex items-center justify-center gap-1.5 px-2 rounded-md bg-[#06B6D4] hover:bg-[#22D3EE] text-[#060709] text-xs font-bold whitespace-nowrap cursor-pointer">
+          <Plus className="w-4 h-4 shrink-0" /> Add Screen
+        </button>
+        <button onClick={() => onAddLayer(true)}
+          className="min-h-[44px] flex items-center justify-center gap-1.5 px-2 rounded-md bg-[#F43F5E] hover:bg-[#FB7185] text-white text-xs font-bold whitespace-nowrap cursor-pointer">
+          <Square className="w-3.5 h-3.5 shrink-0" /> Add Mask
+        </button>
+      </div>
+
       {/* Scrollable Workspace Sections */}
-      <div className="flex-1 overflow-y-auto divide-y divide-[#262A35]">
-        <section className="p-3 space-y-2.5">
-          <h2 className="text-xs font-semibold text-[#94A3B8] flex items-center gap-1.5"><Tv2 className="w-3.5 h-3.5 text-[#06B6D4]" /> Output Resolution</h2>
-          <select aria-label="Output resolution" disabled={isRecording} value={showCustom || !matchedPreset ? 'custom' : matchedPreset.label}
-            onChange={e=>{const preset=OUTPUT_PRESETS.find(p=>p.label===e.target.value);setShowCustom(!preset);if(preset)onOutputResolution(preset);}}
-            className="w-full min-h-[38px] px-2 rounded-md bg-[#181B22] border border-[#262A35] text-sm text-[#F1F5F9]">
-            {OUTPUT_PRESETS.map(p=><option key={p.label} value={p.label}>{p.label}</option>)}<option value="custom">Custom pixels</option>
-          </select>
-          {(showCustom || !matchedPreset) && <div className="space-y-2">
-            <div className="grid grid-cols-2 gap-2">
-              <label className="text-[11px] text-[#94A3B8]">Width<input aria-label="Output width" type="number" min="64" max="4096" value={customWidth} onChange={e=>setCustomWidth(e.target.value)} className="block w-full p-2 rounded bg-[#181B22] border border-[#262A35] text-[#F1F5F9]" disabled={isRecording}/></label>
-              <label className="text-[11px] text-[#94A3B8]">Height<input aria-label="Output height" type="number" min="64" max="4096" value={customHeight} onChange={e=>setCustomHeight(e.target.value)} className="block w-full p-2 rounded bg-[#181B22] border border-[#262A35] text-[#F1F5F9]" disabled={isRecording}/></label>
-            </div>
-            <button disabled={!validOutput(customValue)||isRecording} onClick={()=>onOutputResolution(customValue)} className="w-full p-2 rounded-md bg-[#06B6D4]/20 text-[#06B6D4] text-xs disabled:opacity-40">Apply custom resolution</button>
-            {!validOutput(customValue) && <p className="text-[11px] text-[#F43F5E]">64–4096 pixels per side, up to 8.85 MP.</p>}
-          </div>}
-          <button disabled={isRecording} onClick={onOpenRender} className="w-full min-h-[38px] rounded-md bg-[#06B6D4]/15 border border-[#06B6D4]/40 text-[#06B6D4] font-semibold text-xs disabled:opacity-40">Render MP4 · fixed FPS</button>
-          <p className="text-[11px] text-[#94A3B8]">Fixed {outputResolution.width} × {outputResolution.height} px · Projector & exports share this frame.</p>
-        </section>
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain divide-y divide-[#262A35]">
         {/* Section 1: Layers */}
         <section className="p-3 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
@@ -207,22 +203,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <Layers className="w-3.5 h-3.5 text-[#06B6D4]" />
               <span>Layers ({layers.length})</span>
             </h2>
-            <div className="flex gap-1.5">
-              <button
-                onClick={() => onAddLayer(false)}
-                className="min-h-[34px] flex items-center gap-1 px-2.5 bg-[#06B6D4]/15 hover:bg-[#06B6D4]/25 text-[#06B6D4] rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Screen</span>
-              </button>
-              <button
-                onClick={() => onAddLayer(true)}
-                className="min-h-[34px] flex items-center gap-1 px-2.5 bg-[#F43F5E]/15 hover:bg-[#F43F5E]/25 text-[#F43F5E] rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <Square className="w-3 h-3" />
-                <span>Mask</span>
-              </button>
-            </div>
           </div>
 
           <div className="max-h-[190px] overflow-y-auto space-y-1 pr-0.5">
@@ -607,10 +587,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
         </section>
 
+        <section className="p-3 space-y-2.5">
+          <h2 className="text-xs font-semibold text-[#94A3B8] flex items-center gap-1.5"><Tv2 className="w-3.5 h-3.5 text-[#06B6D4]" /> Output Resolution</h2>
+          <select aria-label="Output resolution" disabled={isRecording} value={showCustom || !matchedPreset ? 'custom' : matchedPreset.label}
+            onChange={e=>{const preset=OUTPUT_PRESETS.find(p=>p.label===e.target.value);setShowCustom(!preset);if(preset)onOutputResolution(preset);}}
+            className="w-full min-h-[38px] px-2 rounded-md bg-[#181B22] border border-[#262A35] text-sm text-[#F1F5F9]">
+            {OUTPUT_PRESETS.map(p=><option key={p.label} value={p.label}>{p.label}</option>)}<option value="custom">Custom pixels</option>
+          </select>
+          {(showCustom || !matchedPreset) && <div className="space-y-2">
+            <div className="grid grid-cols-2 gap-2">
+              <label className="text-[11px] text-[#94A3B8]">Width<input aria-label="Output width" type="number" min="64" max="4096" value={customWidth} onChange={e=>setCustomWidth(e.target.value)} className="block w-full p-2 rounded bg-[#181B22] border border-[#262A35] text-[#F1F5F9]" disabled={isRecording}/></label>
+              <label className="text-[11px] text-[#94A3B8]">Height<input aria-label="Output height" type="number" min="64" max="4096" value={customHeight} onChange={e=>setCustomHeight(e.target.value)} className="block w-full p-2 rounded bg-[#181B22] border border-[#262A35] text-[#F1F5F9]" disabled={isRecording}/></label>
+            </div>
+            <button disabled={!validOutput(customValue)||isRecording} onClick={()=>onOutputResolution(customValue)} className="w-full p-2 rounded-md bg-[#06B6D4]/20 text-[#06B6D4] text-xs disabled:opacity-40">Apply custom resolution</button>
+            {!validOutput(customValue) && <p className="text-[11px] text-[#F43F5E]">64–4096 pixels per side, up to 8.85 MP.</p>}
+          </div>}
+          <button disabled={isRecording} onClick={onOpenRender} className="w-full min-h-[38px] rounded-md bg-[#06B6D4]/15 border border-[#06B6D4]/40 text-[#06B6D4] font-semibold text-xs disabled:opacity-40">Render MP4 · fixed FPS</button>
+          <p className="text-[11px] text-[#94A3B8]">Fixed {outputResolution.width} × {outputResolution.height} px · Projector & exports share this frame.</p>
+        </section>
         {/* Section 4: Shortcuts & Maintenance */}
         <section className="p-3 space-y-2.5">
           <div className="space-y-1 text-xs text-[#94A3B8] leading-relaxed">
             <div className="font-semibold text-[#CBD5E1] mb-1">Controls</div>
+            <div>Drag point or edge: Edit shape</div>
+            <div>Snap ON: Attach to nearby points / edges</div>
             <div>Double-tap edge: Add point</div>
             <div>Double-tap point: Curve / Linear</div>
             <div>Tap point: Show delete popup</div>

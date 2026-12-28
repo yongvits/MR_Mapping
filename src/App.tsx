@@ -893,6 +893,10 @@ function MappingStudio() {
 
   const handleToggleFullscreen = () => {
     if (!document.fullscreenElement) {
+      if (!document.documentElement.requestFullscreen) {
+        notify("Fullscreen is unavailable in this browser. Use Hide UI for a clean preview.", "info");
+        return;
+      }
       document.documentElement.requestFullscreen().catch(() => {
         notify('Fullscreen request was blocked by the browser.', 'warning');
       });
@@ -931,6 +935,7 @@ function MappingStudio() {
         <HeaderBar
           mode={mode}
           sidebarOpen={isSidebarOpen}
+          onAddLayer={handleAddLayer}
           setMode={setMode}
           showGuides={showGuides}
           setShowGuides={setShowGuides}
