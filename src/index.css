@@ -1,35 +1,100 @@
 @import "tailwindcss";
 
+@theme {
+  --font-sans: "Plus Jakarta Sans", "IBM Plex Sans Thai", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: #060709;
+  --color-surface: #111318;
+  --color-surface-elevated: #181B22;
+  --color-border-subtle: #262A35;
+  --color-accent-cyan: #06B6D4;
+  --color-accent-rose: #F43F5E;
+  --color-accent-amber: #F59E0B;
+}
+
 @layer base {
-  body {
-    background-color: #0a0a0a;
-    color: #d4d4d4;
-    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #060709;
+    color: #F1F5F9;
+    font-family: var(--font-sans);
+    overscroll-behavior: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible {
+    outline: 2px solid #06B6D4;
+    outline-offset: 2px;
   }
 }
 
-/* Sophisticated Dark Radial Canvas Background */
-.bg-dark-grid {
-  background-color: #050505;
-  background-image: radial-gradient(#1a1a1a 1px, transparent 1px);
-  background-size: 24px 24px;
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
-/* Custom Scrollbar for Sophisticated Dark Theme */
+/* Custom Range Input for Studio Opacity Sliders */
+input[type="range"].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 9999px;
+  background: #262A35;
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #06B6D4;
+  border: 2px solid #060709;
+  box-shadow: 0 0 0 1px rgba(6, 182, 212, 0.45);
+  cursor: pointer;
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb:hover,
+input[type="range"].studio-slider::-webkit-slider-thumb:active {
+  transform: scale(1.15);
+}
+
+input[type="range"].studio-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #06B6D4;
+  border: 2px solid #060709;
+  box-shadow: 0 0 0 1px rgba(6, 182, 212, 0.45);
+  cursor: pointer;
+}
+
+/* Subtle Custom Scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #111111;
+  background: #111318;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #262626;
+  background: #262A35;
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #00f0ff;
+  background: #06B6D4;
 }

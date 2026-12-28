@@ -1,5 +1,5 @@
 import React from 'react';
-import { Play, Sparkles } from 'lucide-react';
+import { Play } from 'lucide-react';
 
 interface StartOverlayProps {
   onStart: () => void;
@@ -9,28 +9,39 @@ export const StartOverlay: React.FC<StartOverlayProps> = ({ onStart }) => {
   return (
     <div
       onClick={onStart}
-      className="fixed inset-0 z-[10000] bg-[#0A0A0A]/98 flex flex-col items-center justify-center text-[#d4d4d4] cursor-pointer select-none transition-all duration-500 border border-[#262626]"
+      className="fixed inset-0 z-[1000] bg-[#060709] flex flex-col items-center justify-center p-6 text-[#F1F5F9] cursor-pointer select-none"
     >
-      <div className="flex flex-col items-center gap-6 p-8 max-w-md text-center bg-[#111111] rounded-lg border border-[#262626] shadow-2xl">
-        <div className="w-20 h-20 rounded-lg bg-[#00F0FF]/10 border border-[#00F0FF] flex items-center justify-center text-[#00F0FF] shadow-2xl shadow-[#00F0FF]/20 animate-pulse">
-          <Play className="w-10 h-10 translate-x-0.5" />
+      <div className="w-full max-w-md rounded-2xl bg-[#111318] border border-[#262A35] shadow-2xl p-8 flex flex-col items-center text-center gap-6">
+        <div className="w-16 h-16 rounded-xl bg-[#06B6D4]/15 border border-[#06B6D4]/40 flex items-center justify-center text-[#06B6D4]">
+          <Play className="w-7 h-7 translate-x-0.5" />
         </div>
 
-        <div className="space-y-2">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-[#1A1A1A] text-[#00F0FF] border border-[#262626] text-[10px] font-mono font-bold uppercase tracking-widest">
-            <Sparkles className="w-3.5 h-3.5" /> Projection Mapping Web Engine
-          </div>
-          <h1 className="text-2xl font-black tracking-tighter text-white font-mono uppercase">
-            MR MAPPING PRO <span className="text-[#00F0FF]">v48.10</span>
+        <div className="space-y-2.5">
+          <p className="text-xs font-medium text-[#94A3B8]">
+            WebGL Projection Mapping Studio
+          </p>
+          <h1 className="text-2xl font-bold tracking-tight text-[#F1F5F9] text-balance">
+            MR Mapping Pro
           </h1>
-          <p className="text-xs text-[#888] font-mono leading-relaxed">
-            Professional WebGL multi-surface warping, Coons patch grid warping & live video mapping.
+          <p className="text-sm text-[#94A3B8] leading-relaxed">
+            ดัดพื้นผิวหลายเลเยอร์ด้วย Coons Patch รองรับวิดีโอ ภาพ แพตเทิร์นทดสอบ จอโปรเจกเตอร์แยก และการควบคุมแบบสัมผัส
           </p>
         </div>
 
-        <div className="px-6 py-3 rounded bg-[#00F0FF] text-black font-mono font-bold text-xs shadow-xl shadow-[#00F0FF]/20 hover:bg-white transition-all uppercase tracking-wider">
-          ▶ Initialize Engine
-        </div>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onStart();
+          }}
+          className="w-full min-h-[48px] px-6 py-3 rounded-lg bg-[#06B6D4] hover:bg-[#22D3EE] text-[#060709] font-semibold text-sm transition-colors cursor-pointer whitespace-nowrap"
+        >
+          Start Mapping
+        </button>
+
+        <p className="text-xs text-[#64748B]">
+          Tap or click anywhere to unlock video playback
+        </p>
       </div>
     </div>
   );

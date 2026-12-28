@@ -5,7 +5,7 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
-    base: '/MR_Mapping/', // <--- เพิ่มบรรทัดนี้เพื่อให้ GitHub Pages ชี้พาธถูกต้อง
+    base: './', // Relative asset base for universal GitHub Pages & preview hosting
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {

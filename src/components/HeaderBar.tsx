@@ -1,16 +1,16 @@
 import React from 'react';
 import {
-  Menu,
-  Undo2,
-  Redo2,
-  Tv,
-  Maximize2,
-  Hand,
-  Link,
+  Camera,
   Eye,
   EyeOff,
+  Hand,
+  Link2,
+  Maximize2,
+  Menu,
+  Redo2,
+  Tv,
+  Undo2,
   Video,
-  Camera,
 } from 'lucide-react';
 import { AppMode } from '../types';
 
@@ -24,6 +24,8 @@ interface HeaderBarProps {
   isMultiSelect: boolean;
   setIsMultiSelect: (val: boolean) => void;
   isRecording: boolean;
+  canUndo: boolean;
+  canRedo: boolean;
   onToggleRecording: () => void;
   onExportImage: () => void;
   onOpenProjector: () => void;
@@ -31,8 +33,7 @@ interface HeaderBarProps {
   onToggleSidebar: () => void;
   onUndo: () => void;
   onRedo: () => void;
-  isUIHidden?: boolean;
-  onToggleUIHidden?: () => void;
+  onHideUI: () => void;
 }
 
 export const HeaderBar: React.FC<HeaderBarProps> = ({
@@ -45,6 +46,8 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   isMultiSelect,
   setIsMultiSelect,
   isRecording,
+  canUndo,
+  canRedo,
   onToggleRecording,
   onExportImage,
   onOpenProjector,
@@ -52,157 +55,167 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   onToggleSidebar,
   onUndo,
   onRedo,
-  isUIHidden,
-  onToggleUIHidden,
+  onHideUI,
 }) => {
   return (
-    <>
-      {/* Top Left Bar */}
-      <div className="absolute top-3 left-3 z-30 flex items-center gap-1.5 bg-[#141414] p-1.5 rounded-lg border border-[#262626] shadow-2xl">
+    <header className="fixed top-0 left-0 right-0 z-30 flex items-center justify-between gap-2 p-2.5 sm:p-3 pointer-events-none">
+      {/* Zone 1: Drawer Toggle & History */}
+      <div className="pointer-events-auto flex items-center gap-1 bg-[#111318] p-1 rounded-lg border border-[#262A35] shadow-xl shrink-0">
         <button
           onClick={onToggleSidebar}
-          className="p-2 rounded bg-[#1f1f1f] hover:bg-[#2a2a2a] text-[#d4d4d4] hover:text-[#00F0FF] border border-[#262626] transition cursor-pointer"
-          title="Toggle Panel"
+          className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-md text-[#F1F5F9] hover:bg-[#181B22] hover:text-[#06B6D4] transition-colors cursor-pointer"
+          title="Toggle layers & media panel"
+          aria-label="Toggle layers panel"
         >
           <Menu className="w-4 h-4" />
         </button>
+        <div className="w-px h-5 bg-[#262A35] mx-0.5" />
         <button
           onClick={onUndo}
-          className="p-2 rounded bg-[#1f1f1f] hover:bg-[#2a2a2a] text-[#d4d4d4] hover:text-[#00F0FF] border border-[#262626] transition cursor-pointer"
-          title="Undo (Ctrl+Z / Cmd+Z)"
+          disabled={!canUndo}
+          className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-md transition-colors ${
+            canUndo
+              ? 'text-[#F1F5F9] hover:bg-[#181B22] hover:text-[#06B6D4] cursor-pointer'
+              : 'text-[#475569] cursor-not-allowed'
+          }`}
+          title="Undo (Ctrl+Z or 2-finger tap)"
+          aria-label="Undo"
         >
           <Undo2 className="w-4 h-4" />
         </button>
         <button
           onClick={onRedo}
-          className="p-2 rounded bg-[#1f1f1f] hover:bg-[#2a2a2a] text-[#d4d4d4] hover:text-[#00F0FF] border border-[#262626] transition cursor-pointer"
-          title="Redo (Alt+Z / Ctrl+Shift+Z / Ctrl+Y)"
+          disabled={!canRedo}
+          className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-md transition-colors ${
+            canRedo
+              ? 'text-[#F1F5F9] hover:bg-[#181B22] hover:text-[#06B6D4] cursor-pointer'
+              : 'text-[#475569] cursor-not-allowed'
+          }`}
+          title="Redo (Alt+Z, Ctrl+Shift+Z, or 3-finger tap)"
+          aria-label="Redo"
         >
           <Redo2 className="w-4 h-4" />
         </button>
       </div>
 
-      {/* Mode Indicator Pill (Centered Top) */}
-      <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex items-center bg-[#141414] p-1 rounded-lg border border-[#262626] shadow-2xl">
+      {/* Zone 2: Mode Switch (INPUT / OUTPUT) */}
+      <div className="pointer-events-auto flex items-center gap-1 bg-[#111318] p-1 rounded-lg border border-[#262A35] shadow-xl shrink-0">
         <button
           onClick={() => setMode('INPUT')}
-          className={`px-3.5 py-1 text-xs font-mono font-bold rounded transition cursor-pointer ${
+          className={`min-h-[40px] px-3 sm:px-4 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
             mode === 'INPUT'
-              ? 'bg-[#00F0FF] text-black shadow-md shadow-[#00F0FF]/20 font-extrabold'
-              : 'text-[#888] hover:text-white'
+              ? 'bg-[#06B6D4] text-[#060709]'
+              : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22]'
           }`}
         >
-          INPUT (Source)
+          Input
         </button>
         <button
           onClick={() => setMode('OUTPUT')}
-          className={`px-3.5 py-1 text-xs font-mono font-bold rounded transition cursor-pointer ${
+          className={`min-h-[40px] px-3 sm:px-4 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
             mode === 'OUTPUT'
-              ? 'bg-[#00F0FF] text-black shadow-md shadow-[#00F0FF]/20 font-extrabold'
-              : 'text-[#888] hover:text-white'
+              ? 'bg-[#06B6D4] text-[#060709]'
+              : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22]'
           }`}
         >
-          OUTPUT (Mapping)
+          Output
         </button>
       </div>
 
-      {/* Top Right Tools Bar */}
-      <div className="absolute top-3 right-3 z-30 flex items-center gap-2">
-        {/* Export Quick Tools */}
+      {/* Zone 3: Export, View & Canvas Tools */}
+      <div className="pointer-events-auto flex items-center gap-1 bg-[#111318] p-1 rounded-lg border border-[#262A35] shadow-xl shrink-0">
         <button
           onClick={onExportImage}
-          className="p-2 rounded-lg bg-[#141414] hover:bg-[#1f1f1f] text-[#00F0FF] border border-[#262626] hover:border-[#00F0FF]/50 transition cursor-pointer flex items-center gap-1.5 text-xs font-mono"
-          title="Capture PNG Image (Clean mapping)"
+          className="min-h-[40px] px-2.5 flex items-center gap-1.5 rounded-md text-xs font-medium text-[#F1F5F9] hover:bg-[#181B22] hover:text-[#06B6D4] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          title="Save clean PNG snapshot"
         >
-          <Camera className="w-4 h-4 text-[#00F0FF]" />
-          <span className="hidden sm:inline">PNG</span>
+          <Camera className="w-4 h-4 text-[#06B6D4]" />
+          <span className="hidden lg:inline">PNG</span>
         </button>
 
         <button
           onClick={onToggleRecording}
-          className={`p-2 rounded-lg border transition cursor-pointer flex items-center gap-1.5 text-xs font-mono ${
+          className={`min-h-[40px] px-2.5 flex items-center gap-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
             isRecording
-              ? 'bg-[#FF00F0] text-white border-[#FF00F0] animate-pulse shadow-lg shadow-[#FF00F0]/40'
-              : 'bg-[#141414] hover:bg-[#1f1f1f] text-[#FF00F0] border-[#262626] hover:border-[#FF00F0]/50'
+              ? 'bg-[#F43F5E] text-white'
+              : 'text-[#F1F5F9] hover:bg-[#181B22] hover:text-[#F43F5E]'
           }`}
-          title={isRecording ? 'Stop Recording' : 'Record Video Output'}
+          title={isRecording ? 'Stop video recording' : 'Record clean video output'}
         >
-          <Video className="w-4 h-4" />
-          <span>{isRecording ? 'REC' : 'Record'}</span>
+          <Video className={`w-4 h-4 ${isRecording ? 'text-white' : 'text-[#F43F5E]'}`} />
+          <span className="hidden sm:inline">{isRecording ? 'Stop' : 'Record'}</span>
         </button>
 
-        <div className="h-6 w-px bg-[#262626] my-auto" />
+        <div className="w-px h-5 bg-[#262A35] mx-0.5 hidden sm:block" />
 
-        {/* Projector Cast */}
-        <button
-          onClick={onOpenProjector}
-          className="p-2.5 rounded-lg bg-[#141414] hover:bg-[#1f1f1f] text-[#FF00F0] border border-[#262626] hover:border-[#FF00F0]/60 transition cursor-pointer"
-          title="Open Projector Window (Extended Display Output)"
-        >
-          <Tv className="w-4.5 h-4.5" />
-        </button>
-
-        {/* Fullscreen */}
-        <button
-          onClick={onToggleFullscreen}
-          className="p-2.5 rounded-lg bg-[#141414] hover:bg-[#1f1f1f] text-[#d4d4d4] hover:text-white border border-[#262626] transition cursor-pointer"
-          title="Toggle Fullscreen"
-        >
-          <Maximize2 className="w-4.5 h-4.5" />
-        </button>
-
-        {/* Pan Toggle */}
         <button
           onClick={() => setIsPanMode(!isPanMode)}
-          className={`p-2.5 rounded-lg border transition cursor-pointer ${
+          className={`min-h-[40px] min-w-[40px] flex items-center justify-center rounded-md transition-colors cursor-pointer ${
             isPanMode
-              ? 'bg-[#00F0FF] text-black border-[#00F0FF] font-bold shadow-lg shadow-[#00F0FF]/30'
-              : 'bg-[#141414] hover:bg-[#1f1f1f] text-[#d4d4d4] border-[#262626]'
+              ? 'bg-[#06B6D4] text-[#060709]'
+              : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22]'
           }`}
-          title="Pan Canvas Mode (Hold Spacebar)"
+          title="Pan canvas (or hold Spacebar)"
+          aria-label="Pan mode"
         >
-          <Hand className="w-4.5 h-4.5" />
+          <Hand className="w-4 h-4" />
         </button>
 
-        {/* Multi-Select Toggle */}
         <button
           onClick={() => setIsMultiSelect(!isMultiSelect)}
-          className={`p-2.5 rounded-lg border transition cursor-pointer ${
+          className={`hidden md:flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md transition-colors cursor-pointer ${
             isMultiSelect
-              ? 'bg-[#00FF41] text-black border-[#00FF41] font-bold shadow-lg shadow-[#00FF41]/30'
-              : 'bg-[#141414] hover:bg-[#1f1f1f] text-[#d4d4d4] border-[#262626]'
+              ? 'bg-[#06B6D4] text-[#060709]'
+              : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22]'
           }`}
-          title="Multi-Select Points Mode"
+          title="Multi-select points"
+          aria-label="Multi-select points"
         >
-          <Link className="w-4.5 h-4.5" />
+          <Link2 className="w-4 h-4" />
         </button>
 
-        {/* Guides Switch */}
         <button
           onClick={() => setShowGuides(!showGuides)}
-          className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-xs font-mono font-bold transition cursor-pointer ${
+          className={`min-h-[40px] px-2.5 flex items-center gap-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
             showGuides
-              ? 'bg-[#141414] text-[#00F0FF] border-[#00F0FF]/60'
-              : 'bg-[#141414] text-[#666] border-[#262626]'
+              ? 'text-[#06B6D4] bg-[#06B6D4]/12'
+              : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22]'
           }`}
-          title="Toggle Warping Wireframes & Guides"
+          title="Toggle wireframes and points"
         >
           {showGuides ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
-          <span className="hidden md:inline">GUIDES</span>
+          <span className="hidden xl:inline">Guides</span>
         </button>
 
-        {/* Hide All UI Button */}
-        {onToggleUIHidden && (
-          <button
-            onClick={onToggleUIHidden}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-mono font-bold bg-[#141414] text-[#FF00F0] border-[#FF00F0]/60 hover:bg-[#FF00F0]/20 transition cursor-pointer"
-            title="Hide All Interface (Press 'H' or ESC to toggle)"
-          >
-            <EyeOff className="w-4 h-4 text-[#FF00F0]" />
-            <span className="hidden md:inline">HIDE UI</span>
-          </button>
-        )}
+        <button
+          onClick={onOpenProjector}
+          className="hidden sm:flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md text-[#94A3B8] hover:text-[#06B6D4] hover:bg-[#181B22] transition-colors cursor-pointer"
+          title="Open extended projector window"
+          aria-label="Open projector window"
+        >
+          <Tv className="w-4 h-4" />
+        </button>
+
+        <button
+          onClick={onToggleFullscreen}
+          className="hidden md:flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22] transition-colors cursor-pointer"
+          title="Toggle fullscreen"
+          aria-label="Toggle fullscreen"
+        >
+          <Maximize2 className="w-4 h-4" />
+        </button>
+
+        <div className="w-px h-5 bg-[#262A35] mx-0.5" />
+
+        <button
+          onClick={onHideUI}
+          className="min-h-[40px] px-2.5 flex items-center gap-1.5 rounded-md text-xs font-medium text-[#F43F5E] hover:bg-[#F43F5E]/15 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          title="Hide all UI (Press H or Esc to toggle)"
+        >
+          <EyeOff className="w-4 h-4" />
+          <span className="hidden lg:inline">Hide UI</span>
+        </button>
       </div>
-    </>
+    </header>
   );
 };

@@ -1,53 +1,62 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import {
-  Save,
-  FolderOpen,
-  Plus,
-  Square,
-  Play,
-  Pause,
-  Volume2,
-  VolumeX,
-  RotateCcw,
-  Trash2,
-  Upload,
-  Grid,
-  Sparkles,
-  ChevronUp,
   ChevronDown,
+  ChevronUp,
+  Copy,
   Eye,
   EyeOff,
-  Lock,
-  Unlock,
+  FolderOpen,
+  Grid,
   Layers,
-  Sliders,
-  Tv2
+  Lock,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  RotateCcw,
+  Save,
+  SlidersHorizontal,
+  Square,
+  Target,
+  Trash2,
+  Tv2,
+  Unlock,
+  Upload,
+  Volume2,
+  VolumeX,
+  Waves,
+  X,
 } from 'lucide-react';
-import { LayerData, MediaItem, AppMode } from '../types';
+import { AppMode, BlendMode, LayerData, MediaItem } from '../types';
 
 interface SidebarProps {
   isOpen: boolean;
+  onClose: () => void;
   mode: AppMode;
-  setMode: (mode: AppMode) => void;
   layers: LayerData[];
   activeLayerId: number | null;
   onSetActiveLayer: (id: number) => void;
   onAddLayer: (isMask: boolean) => void;
+  onDuplicateLayer: (id: number) => void;
+  onRenameLayer: (id: number, name: string) => void;
   onDeleteLayer: () => void;
   onResetLayer: () => void;
   onReorderLayer: (id: number, direction: 'up' | 'down') => void;
   onToggleLayerVisibility: (id: number) => void;
   onToggleLayerLock: (id: number) => void;
+  onChangeLayerOpacity: (id: number, opacity: number) => void;
+  onChangeLayerBlendMode: (id: number, blendMode: BlendMode) => void;
   mediaPool: Record<string, MediaItem>;
   onUploadMedia: (file: File) => Promise<void>;
+  onDeleteMedia: (mediaId: string) => void;
   onSelectGenerator: (type: string) => void;
   onSetLayerMedia: (layerId: number, mediaId: string | null) => void;
   isCheckerActive: boolean;
   onToggleChecker: () => void;
   onTogglePlayPauseAll: () => void;
   onToggleMuteAll: () => void;
-  onToggleLayerPlayPause: (layerId: number) => void;
-  onToggleLayerMute: (layerId: number) => void;
+  onToggleMediaPlayPause: (mediaId: string) => void;
+  onToggleMediaMute: (mediaId: string) => void;
   onSaveProject: () => void;
   onLoadProject: (file: File) => void;
   onClearAutoSave: () => void;
@@ -55,77 +64,98 @@ interface SidebarProps {
 
 export const Sidebar: React.FC<SidebarProps> = ({
   isOpen,
+  onClose,
   mode,
-  setMode,
   layers,
   activeLayerId,
   onSetActiveLayer,
   onAddLayer,
+  onDuplicateLayer,
+  onRenameLayer,
   onDeleteLayer,
   onResetLayer,
   onReorderLayer,
   onToggleLayerVisibility,
   onToggleLayerLock,
+  onChangeLayerOpacity,
+  onChangeLayerBlendMode,
   mediaPool,
   onUploadMedia,
+  onDeleteMedia,
   onSelectGenerator,
   onSetLayerMedia,
   isCheckerActive,
   onToggleChecker,
   onTogglePlayPauseAll,
   onToggleMuteAll,
-  onToggleLayerPlayPause,
-  onToggleLayerMute,
+  onToggleMediaPlayPause,
+  onToggleMediaMute,
   onSaveProject,
   onLoadProject,
   onClearAutoSave,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const projectInputRef = useRef<HTMLInputElement>(null);
+  const [editingLayerId, setEditingLayerId] = useState<number | null>(null);
+  const [draftName, setDraftName] = useState<string>('');
 
   const activeLayer = layers.find((l) => l.id === activeLayerId);
   const activeMedia = activeLayer?.mediaId ? mediaPool[activeLayer.mediaId] : null;
-
-  // Check playing/muting status
   const mediaList = Object.values(mediaPool) as MediaItem[];
-  const anyPlaying = mediaList.some(
-    (m) => m.element && !(m.element as HTMLVideoElement).paused
-  );
-  const anyMuted = mediaList.every(
-    (m) => m.element && (m.element as HTMLVideoElement).muted
-  );
+  const videoList = mediaList.filter((m) => m.type === 'video');
+  const anyPlaying = videoList.some((m) => !m.userPaused);
+  const allMuted = videoList.length > 0 && videoList.every((m) => m.muted !== false);
+
+  const commitRename = () => {
+    if (editingLayerId !== null && draftName.trim()) {
+      onRenameLayer(editingLayerId, draftName.trim());
+    }
+    setEditingLayerId(null);
+    setDraftName('');
+  };
 
   return (
-    <div
-      className={`fixed top-0 left-0 h-full w-[290px] bg-[#111111] border-r border-[#262626] text-[#d4d4d4] z-40 flex flex-col transition-transform duration-300 shadow-2xl ${
+    <aside
+      aria-label="Studio panel"
+      className={`fixed top-0 left-0 h-full w-[310px] max-w-[88vw] bg-[#111318] border-r border-[#262A35] text-[#F1F5F9] z-40 flex flex-col transition-transform duration-200 ease-out shadow-2xl ${
         isOpen ? 'translate-x-0' : '-translate-x-full'
       }`}
     >
-      {/* Header */}
-      <div className="pt-16 pb-3 px-4 bg-[#141414] border-b border-[#262626] flex items-center justify-between">
-        <div>
-          <h1 className="text-sm font-extrabold text-white tracking-tighter uppercase flex items-center gap-2">
-            <span className="w-4 h-4 bg-[#00F0FF] rounded-sm inline-block" />
-            MR MAPPING PRO
+      {/* Top Header */}
+      <div className="px-4 py-3.5 bg-[#111318] border-b border-[#262A35] flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <h1 className="text-sm font-bold tracking-tight text-[#F1F5F9] truncate">
+            MR Mapping Pro
           </h1>
-          <p className="text-[10px] text-[#666] font-mono mt-0.5">ENGINE v48.10 | COONS WARP</p>
+          <p className="text-[11px] text-[#94A3B8] truncate">
+            Projection Mapping Studio
+          </p>
         </div>
+        <button
+          onClick={onClose}
+          className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-md text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22] transition-colors cursor-pointer shrink-0"
+          aria-label="Close panel"
+        >
+          <X className="w-4 h-4" />
+        </button>
       </div>
 
-      {/* Project Bar */}
-      <div className="p-2.5 border-b border-[#262626] grid grid-cols-2 gap-1.5 bg-[#0F0F0F]">
+      {/* Project Actions */}
+      <div className="p-3 border-b border-[#262A35] grid grid-cols-2 gap-2">
         <button
           onClick={onSaveProject}
-          className="flex items-center justify-center gap-1.5 py-1.5 px-2 bg-[#1A1A1A] hover:bg-[#262626] border border-[#333] hover:border-[#00F0FF]/50 text-xs font-mono font-medium rounded transition cursor-pointer text-[#d4d4d4]"
+          className="min-h-[40px] flex items-center justify-center gap-1.5 px-3 bg-[#181B22] hover:bg-[#222630] border border-[#262A35] text-xs font-medium rounded-lg transition-colors cursor-pointer text-[#F1F5F9] whitespace-nowrap"
         >
-          <Save className="w-3.5 h-3.5 text-[#00F0FF]" /> Save Project
+          <Save className="w-3.5 h-3.5 text-[#06B6D4] shrink-0" />
+          <span>Save JSON</span>
         </button>
-        <label className="flex items-center justify-center gap-1.5 py-1.5 px-2 bg-[#1A1A1A] hover:bg-[#262626] border border-[#333] hover:border-[#00F0FF]/50 text-xs font-mono font-medium rounded transition cursor-pointer text-[#d4d4d4]">
-          <FolderOpen className="w-3.5 h-3.5 text-[#00F0FF]" /> Load
+        <label className="min-h-[40px] flex items-center justify-center gap-1.5 px-3 bg-[#181B22] hover:bg-[#222630] border border-[#262A35] text-xs font-medium rounded-lg transition-colors cursor-pointer text-[#F1F5F9] whitespace-nowrap">
+          <FolderOpen className="w-3.5 h-3.5 text-[#06B6D4] shrink-0" />
+          <span>Load JSON</span>
           <input
             ref={projectInputRef}
             type="file"
-            accept=".json"
+            accept=".json,application/json"
             className="hidden"
             onChange={(e) => {
               if (e.target.files?.[0]) {
@@ -137,110 +167,300 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </label>
       </div>
 
-      {/* Layers & Surfaces Management */}
-      <div className="p-3 border-b border-[#262626] flex flex-col gap-2">
-        <div className="flex items-center justify-between">
-          <span className="text-[10px] font-bold uppercase tracking-widest text-[#666] flex items-center gap-1 font-mono">
-            <Layers className="w-3.5 h-3.5 text-[#00F0FF]" /> LAYERS & MEDIA
-          </span>
-          <div className="flex gap-1">
-            <button
-              onClick={() => onAddLayer(false)}
-              className="flex items-center gap-1 px-2 py-1 bg-[#1F1F1F] hover:bg-[#262626] text-[#00F0FF] border border-[#333] hover:border-[#00F0FF] rounded text-[10px] font-mono font-bold transition cursor-pointer"
-            >
-              <Plus className="w-3 h-3" /> Screen
-            </button>
-            <button
-              onClick={() => onAddLayer(true)}
-              className="flex items-center gap-1 px-2 py-1 bg-[#1F1F1F] hover:bg-[#262626] text-[#FF00F0] border border-[#333] hover:border-[#FF00F0] rounded text-[10px] font-mono font-bold transition cursor-pointer"
-            >
-              <Square className="w-3 h-3" /> Mask
-            </button>
-          </div>
-        </div>
-
-        {/* Layers List */}
-        <div className="max-h-[140px] overflow-y-auto pr-1 flex flex-col gap-1 text-xs">
-          {layers.length === 0 ? (
-            <div className="text-[11px] text-[#666] text-center py-3 italic font-mono">
-              No surfaces created. Click + Screen or + Mask.
+      {/* Scrollable Workspace Sections */}
+      <div className="flex-1 overflow-y-auto divide-y divide-[#262A35]">
+        {/* Section 1: Layers */}
+        <section className="p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold text-[#94A3B8] flex items-center gap-1.5">
+              <Layers className="w-3.5 h-3.5 text-[#06B6D4]" />
+              <span>Layers ({layers.length})</span>
+            </h2>
+            <div className="flex gap-1.5">
+              <button
+                onClick={() => onAddLayer(false)}
+                className="min-h-[34px] flex items-center gap-1 px-2.5 bg-[#06B6D4]/15 hover:bg-[#06B6D4]/25 text-[#06B6D4] rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Screen</span>
+              </button>
+              <button
+                onClick={() => onAddLayer(true)}
+                className="min-h-[34px] flex items-center gap-1 px-2.5 bg-[#F43F5E]/15 hover:bg-[#F43F5E]/25 text-[#F43F5E] rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Square className="w-3 h-3" />
+                <span>Mask</span>
+              </button>
             </div>
-          ) : (
-            layers.map((ly) => {
-              const isActive = ly.id === activeLayerId;
-              return (
-                <div
-                  key={ly.id}
-                  onClick={() => onSetActiveLayer(ly.id)}
-                  className={`flex items-center justify-between p-2 rounded border cursor-pointer transition ${
-                    isActive
-                      ? 'bg-[#00F0FF]/10 border-[#00F0FF]/60 text-[#00F0FF]'
-                      : 'bg-[#1A1A1A] border-[#262626] text-[#d4d4d4] hover:border-[#333]'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 overflow-hidden">
-                    <span className="text-sm">
-                      {ly.isMask ? '⬛' : '📺'}
-                    </span>
-                    <span className="font-semibold truncate text-[11px] font-mono">
-                      {ly.name}
+          </div>
+
+          <div className="max-h-[190px] overflow-y-auto space-y-1 pr-0.5">
+            {layers.length === 0 ? (
+              <p className="text-xs text-[#64748B] text-center py-4">
+                No surfaces yet. Add a Screen or Mask to start.
+              </p>
+            ) : (
+              [...layers].reverse().map((ly, revIdx) => {
+                const isActive = ly.id === activeLayerId;
+                const isEditing = editingLayerId === ly.id;
+                const isTop = revIdx === 0;
+                const isBottom = revIdx === layers.length - 1;
+
+                return (
+                  <div
+                    key={ly.id}
+                    onClick={() => onSetActiveLayer(ly.id)}
+                    className={`flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-lg border cursor-pointer transition-colors min-h-[44px] ${
+                      isActive
+                        ? 'bg-[#181B22] border-[#06B6D4]/70 text-[#F1F5F9]'
+                        : 'bg-[#0C0E12] border-[#1F232E] text-[#CBD5E1] hover:border-[#334155]'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      <span
+                        className={`w-2.5 h-2.5 rounded-sm shrink-0 ${
+                          ly.isMask ? 'bg-[#F43F5E]' : 'bg-[#06B6D4]'
+                        } ${ly.visible === false ? 'opacity-30' : ''}`}
+                      />
+                      {isEditing ? (
+                        <input
+                          type="text"
+                          value={draftName}
+                          autoFocus
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => setDraftName(e.target.value)}
+                          onBlur={commitRename}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') commitRename();
+                            if (e.key === 'Escape') setEditingLayerId(null);
+                          }}
+                          className="w-full min-w-0 px-1.5 py-0.5 text-xs bg-[#060709] border border-[#06B6D4] rounded text-[#F1F5F9] outline-none"
+                        />
+                      ) : (
+                        <span
+                          className={`text-xs font-medium truncate ${
+                            ly.visible === false ? 'opacity-50 line-through' : ''
+                          }`}
+                          title={ly.name}
+                        >
+                          {ly.name}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setEditingLayerId(ly.id);
+                          setDraftName(ly.name);
+                        }}
+                        className="p-1.5 rounded text-[#64748B] hover:text-[#F1F5F9] hover:bg-white/5 cursor-pointer"
+                        title="Rename layer"
+                        aria-label="Rename layer"
+                      >
+                        <Pencil className="w-3 h-3" />
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleLayerLock(ly.id);
+                        }}
+                        className={`p-1.5 rounded hover:bg-white/5 cursor-pointer ${
+                          ly.locked ? 'text-[#F59E0B]' : 'text-[#64748B] hover:text-[#F1F5F9]'
+                        }`}
+                        title={ly.locked ? 'Unlock layer' : 'Lock layer'}
+                        aria-label={ly.locked ? 'Unlock layer' : 'Lock layer'}
+                      >
+                        {ly.locked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleLayerVisibility(ly.id);
+                        }}
+                        className={`p-1.5 rounded hover:bg-white/5 cursor-pointer ${
+                          ly.visible !== false ? 'text-[#06B6D4]' : 'text-[#64748B]'
+                        }`}
+                        title={ly.visible !== false ? 'Hide layer' : 'Show layer'}
+                        aria-label={ly.visible !== false ? 'Hide layer' : 'Show layer'}
+                      >
+                        {ly.visible !== false ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                      </button>
+                      <div className="flex flex-col">
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onReorderLayer(ly.id, 'up');
+                          }}
+                          disabled={isTop}
+                          className="p-0.5 text-[#64748B] hover:text-[#F1F5F9] disabled:opacity-25 cursor-pointer"
+                          title="Bring forward"
+                          aria-label="Move layer up"
+                        >
+                          <ChevronUp className="w-3 h-3" />
+                        </button>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onReorderLayer(ly.id, 'down');
+                          }}
+                          disabled={isBottom}
+                          className="p-0.5 text-[#64748B] hover:text-[#F1F5F9] disabled:opacity-25 cursor-pointer"
+                          title="Send backward"
+                          aria-label="Move layer down"
+                        >
+                          <ChevronDown className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
+
+        {/* Section 2: Active Surface Properties */}
+        {activeLayer && (
+          <section className="p-3 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-xs font-semibold text-[#94A3B8] truncate">
+                {activeLayer.name}
+              </h2>
+              <span className="text-[11px] font-mono text-[#64748B] tabular-nums shrink-0">
+                {(mode === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints).length} pts
+              </span>
+            </div>
+
+            {!activeLayer.isMask && (
+              <>
+                {/* Opacity slider */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-[#CBD5E1]">Opacity</span>
+                    <span className="font-mono text-[#06B6D4] tabular-nums">
+                      {Math.round((activeLayer.opacity ?? 1) * 100)}%
                     </span>
                   </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    value={Math.round((activeLayer.opacity ?? 1) * 100)}
+                    onChange={(e) => onChangeLayerOpacity(activeLayer.id, Number(e.target.value) / 100)}
+                    className="w-full studio-slider"
+                    aria-label="Layer opacity"
+                  />
+                </div>
 
-                  <div className="flex items-center gap-1 text-[#666]">
+                {/* Blend mode */}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-[#CBD5E1]">Blend</span>
+                  <div className="flex items-center gap-1 bg-[#0C0E12] p-0.5 rounded-md border border-[#262A35]">
                     <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleLayerVisibility(ly.id);
-                      }}
-                      className="p-1 hover:text-white transition"
-                      title="Hide/Show Surface"
+                      onClick={() => onChangeLayerBlendMode(activeLayer.id, 'normal')}
+                      className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                        (activeLayer.blendMode || 'normal') === 'normal'
+                          ? 'bg-[#181B22] text-[#F1F5F9]'
+                          : 'text-[#64748B] hover:text-[#CBD5E1]'
+                      }`}
                     >
-                      {ly.visible !== false ? (
-                        <Eye className="w-3.5 h-3.5 text-[#00F0FF]" />
-                      ) : (
-                        <EyeOff className="w-3.5 h-3.5 text-[#444]" />
-                      )}
-                    </button>
-
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onReorderLayer(ly.id, 'up');
-                      }}
-                      className="p-0.5 hover:text-white transition"
-                      title="Move Up"
-                    >
-                      <ChevronUp className="w-3 h-3" />
+                      Normal
                     </button>
                     <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onReorderLayer(ly.id, 'down');
-                      }}
-                      className="p-0.5 hover:text-white transition"
-                      title="Move Down"
+                      onClick={() => onChangeLayerBlendMode(activeLayer.id, 'additive')}
+                      className={`px-2.5 py-1 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                        activeLayer.blendMode === 'additive'
+                          ? 'bg-[#06B6D4]/20 text-[#06B6D4]'
+                          : 'text-[#64748B] hover:text-[#CBD5E1]'
+                      }`}
                     >
-                      <ChevronDown className="w-3 h-3" />
+                      Additive
                     </button>
                   </div>
                 </div>
-              );
-            })
-          )}
-        </div>
-      </div>
 
-      {/* Scrollable Main Area: Media Pool & Controls */}
-      <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-3">
-        {/* Media Pool Section */}
-        <div className="bg-[#141414] p-2.5 rounded border border-[#262626] flex flex-col gap-2">
-          <div className="flex items-center justify-between">
-            <span className="text-[10px] font-bold uppercase tracking-widest text-[#666] flex items-center gap-1 font-mono">
-              <Tv2 className="w-3.5 h-3.5 text-[#00F0FF]" /> MEDIA POOL
-            </span>
-            <label className="flex items-center gap-1 px-2 py-1 bg-[#1A1A1A] hover:bg-[#262626] text-[#00F0FF] border border-[#333] hover:border-[#00F0FF] rounded text-[10px] font-mono font-bold transition cursor-pointer">
-              <Upload className="w-3 h-3" /> Upload
+                {/* Per-layer Video Controls */}
+                {activeMedia && activeMedia.type === 'video' && (
+                  <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                    <button
+                      onClick={() => onToggleMediaPlayPause(activeMedia.id)}
+                      className="min-h-[38px] flex items-center justify-center gap-1.5 px-2 bg-[#181B22] hover:bg-[#222630] border border-[#262A35] rounded-md text-xs font-medium cursor-pointer"
+                    >
+                      {activeMedia.userPaused ? (
+                        <>
+                          <Play className="w-3.5 h-3.5 text-[#06B6D4]" />
+                          <span>Play</span>
+                        </>
+                      ) : (
+                        <>
+                          <Pause className="w-3.5 h-3.5 text-[#F43F5E]" />
+                          <span>Pause</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      onClick={() => onToggleMediaMute(activeMedia.id)}
+                      className="min-h-[38px] flex items-center justify-center gap-1.5 px-2 bg-[#181B22] hover:bg-[#222630] border border-[#262A35] rounded-md text-xs font-medium cursor-pointer"
+                    >
+                      {activeMedia.muted !== false ? (
+                        <>
+                          <VolumeX className="w-3.5 h-3.5 text-[#F59E0B]" />
+                          <span>Unmute</span>
+                        </>
+                      ) : (
+                        <>
+                          <Volume2 className="w-3.5 h-3.5 text-[#06B6D4]" />
+                          <span>Mute</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* Layer Quick Actions */}
+            <div className="grid grid-cols-3 gap-1.5 pt-1">
+              <button
+                onClick={() => onDuplicateLayer(activeLayer.id)}
+                className="min-h-[38px] flex items-center justify-center gap-1 px-2 bg-[#181B22] hover:bg-[#222630] border border-[#262A35] rounded-md text-xs font-medium text-[#CBD5E1] hover:text-[#F1F5F9] cursor-pointer whitespace-nowrap"
+                title="Duplicate layer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy</span>
+              </button>
+              <button
+                onClick={onResetLayer}
+                className="min-h-[38px] flex items-center justify-center gap-1 px-2 bg-[#181B22] hover:bg-[#222630] border border-[#262A35] rounded-md text-xs font-medium text-[#06B6D4] cursor-pointer whitespace-nowrap"
+                title={`Reset ${mode} points`}
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset</span>
+              </button>
+              <button
+                onClick={onDeleteLayer}
+                className="min-h-[38px] flex items-center justify-center gap-1 px-2 bg-[#181B22] hover:bg-[#F43F5E]/20 border border-[#262A35] rounded-md text-xs font-medium text-[#F43F5E] cursor-pointer whitespace-nowrap"
+                title="Delete layer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete</span>
+              </button>
+            </div>
+          </section>
+        )}
+
+        {/* Section 3: Media Pool & Patterns */}
+        <section className="p-3 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold text-[#94A3B8] flex items-center gap-1.5">
+              <Tv2 className="w-3.5 h-3.5 text-[#06B6D4]" />
+              <span>Media Pool</span>
+            </h2>
+            <label className="min-h-[34px] flex items-center gap-1.5 px-2.5 bg-[#181B22] hover:bg-[#222630] text-[#06B6D4] border border-[#262A35] rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap">
+              <Upload className="w-3.5 h-3.5" />
+              <span>Upload</span>
               <input
                 ref={fileInputRef}
                 type="file"
@@ -256,11 +476,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </label>
           </div>
 
-          {/* Active Surface Media Selection Dropdown */}
-          <div className="flex flex-col gap-1">
-            <span className="text-[10px] text-[#666] font-mono">
-              ASSIGNED MEDIA ({activeLayer ? activeLayer.name : 'NONE'}):
-            </span>
+          <div className="flex gap-1.5">
             <select
               value={activeLayer?.mediaId || ''}
               onChange={(e) => {
@@ -269,123 +485,120 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 }
               }}
               disabled={!activeLayer || activeLayer.isMask}
-              className="bg-[#1A1A1A] border border-[#333] rounded p-1.5 text-xs font-mono text-white outline-none focus:border-[#00F0FF] disabled:opacity-40"
+              className="flex-1 min-w-0 min-h-[40px] bg-[#0C0E12] border border-[#262A35] rounded-md px-2.5 text-xs text-[#F1F5F9] outline-none focus:border-[#06B6D4] disabled:opacity-40"
+              aria-label="Assigned media"
             >
-              <option value="">-- Blank / Solid Black --</option>
-              {(Object.values(mediaPool) as MediaItem[]).map((m) => (
+              <option value="">Blank Surface</option>
+              {mediaList.map((m) => (
                 <option key={m.id} value={m.id}>
-                  {m.type === 'video' ? '🎥' : m.type === 'generator' ? '⚡' : '🖼️'} {m.name}
+                  [{m.type === 'video' ? 'VID' : m.type === 'generator' ? 'GEN' : 'IMG'}] {m.name}
                 </option>
               ))}
             </select>
+            {activeMedia && (
+              <button
+                onClick={() => onDeleteMedia(activeMedia.id)}
+                className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-md bg-[#181B22] hover:bg-[#F43F5E]/20 border border-[#262A35] text-[#94A3B8] hover:text-[#F43F5E] transition-colors cursor-pointer shrink-0"
+                title="Remove media from pool"
+                aria-label="Remove selected media"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
-          {/* Test Pattern Generators */}
-          <div className="flex flex-col gap-1 pt-1">
-            <span className="text-[10px] text-[#666] font-mono">PATTERNS:</span>
-            <div className="grid grid-cols-2 gap-1 text-[10px] font-mono">
+          {/* Test Patterns */}
+          <div className="space-y-1.5 pt-1">
+            <span className="text-[11px] font-medium text-[#94A3B8]">Test Patterns</span>
+            <div className="grid grid-cols-2 gap-1.5">
               <button
                 onClick={() => onSelectGenerator('checkerboard')}
-                className="p-1.5 bg-[#1A1A1A] hover:bg-[#262626] border border-[#333] hover:border-[#00F0FF] rounded text-left font-medium text-[#d4d4d4] transition cursor-pointer flex items-center gap-1"
+                className="min-h-[38px] px-2.5 bg-[#181B22] hover:bg-[#222630] border border-[#262A35] hover:border-[#06B6D4]/60 rounded-md text-xs font-medium text-[#E2E8F0] transition-colors cursor-pointer flex items-center gap-2"
               >
-                <Grid className="w-3 h-3 text-[#00F0FF]" /> Checker
+                <Grid className="w-3.5 h-3.5 text-[#06B6D4] shrink-0" />
+                <span>Checker</span>
               </button>
               <button
                 onClick={() => onSelectGenerator('smpte')}
-                className="p-1.5 bg-[#1A1A1A] hover:bg-[#262626] border border-[#333] hover:border-[#00F0FF] rounded text-left font-medium text-[#d4d4d4] transition cursor-pointer flex items-center gap-1"
+                className="min-h-[38px] px-2.5 bg-[#181B22] hover:bg-[#222630] border border-[#262A35] hover:border-[#06B6D4]/60 rounded-md text-xs font-medium text-[#E2E8F0] transition-colors cursor-pointer flex items-center gap-2"
               >
-                <Sliders className="w-3 h-3 text-[#00F0FF]" /> SMPTE
+                <SlidersHorizontal className="w-3.5 h-3.5 text-[#F59E0B] shrink-0" />
+                <span>SMPTE</span>
               </button>
               <button
                 onClick={() => onSelectGenerator('target')}
-                className="p-1.5 bg-[#1A1A1A] hover:bg-[#262626] border border-[#333] hover:border-[#00F0FF] rounded text-left font-medium text-[#d4d4d4] transition cursor-pointer flex items-center gap-1"
+                className="min-h-[38px] px-2.5 bg-[#181B22] hover:bg-[#222630] border border-[#262A35] hover:border-[#06B6D4]/60 rounded-md text-xs font-medium text-[#E2E8F0] transition-colors cursor-pointer flex items-center gap-2"
               >
-                <Sparkles className="w-3 h-3 text-[#FF00F0]" /> Target
+                <Target className="w-3.5 h-3.5 text-[#F43F5E] shrink-0" />
+                <span>Target</span>
               </button>
               <button
                 onClick={() => onSelectGenerator('cyber')}
-                className="p-1.5 bg-[#1A1A1A] hover:bg-[#262626] border border-[#333] hover:border-[#00F0FF] rounded text-left font-medium text-[#d4d4d4] transition cursor-pointer flex items-center gap-1"
+                className="min-h-[38px] px-2.5 bg-[#181B22] hover:bg-[#222630] border border-[#262A35] hover:border-[#06B6D4]/60 rounded-md text-xs font-medium text-[#E2E8F0] transition-colors cursor-pointer flex items-center gap-2"
               >
-                <Tv2 className="w-3 h-3 text-[#00FF41]" /> Cyber
+                <Waves className="w-3.5 h-3.5 text-[#22D3EE] shrink-0" />
+                <span>Pulse Grid</span>
               </button>
             </div>
           </div>
 
           {/* Master Transport Controls */}
-          <div className="grid grid-cols-2 gap-1.5 pt-2 border-t border-[#262626]">
-            <button
-              onClick={onTogglePlayPauseAll}
-              className="py-1.5 px-2 bg-[#1A1A1A] hover:bg-[#262626] border border-[#333] text-xs font-mono font-bold rounded transition cursor-pointer flex items-center justify-center gap-1 text-white"
-            >
-              {anyPlaying ? <Pause className="w-3.5 h-3.5 text-[#FF00F0]" /> : <Play className="w-3.5 h-3.5 text-[#00FF41]" />}
-              {anyPlaying ? 'Pause All' : 'Play All'}
-            </button>
-            <button
-              onClick={onToggleMuteAll}
-              className="py-1.5 px-2 bg-[#1A1A1A] hover:bg-[#262626] border border-[#333] text-xs font-mono font-bold rounded transition cursor-pointer flex items-center justify-center gap-1 text-white"
-            >
-              {anyMuted ? <VolumeX className="w-3.5 h-3.5 text-[#FF00F0]" /> : <Volume2 className="w-3.5 h-3.5 text-[#00F0FF]" />}
-              {anyMuted ? 'Unmute' : 'Mute'}
-            </button>
-          </div>
-        </div>
+          {videoList.length > 0 && (
+            <div className="grid grid-cols-2 gap-1.5 pt-1">
+              <button
+                onClick={onTogglePlayPauseAll}
+                className="min-h-[38px] flex items-center justify-center gap-1.5 px-2 bg-[#181B22] hover:bg-[#222630] border border-[#262A35] text-xs font-medium rounded-md transition-colors cursor-pointer text-[#F1F5F9]"
+              >
+                {anyPlaying ? <Pause className="w-3.5 h-3.5 text-[#F43F5E]" /> : <Play className="w-3.5 h-3.5 text-[#06B6D4]" />}
+                <span>{anyPlaying ? 'Pause All' : 'Play All'}</span>
+              </button>
+              <button
+                onClick={onToggleMuteAll}
+                className="min-h-[38px] flex items-center justify-center gap-1.5 px-2 bg-[#181B22] hover:bg-[#222630] border border-[#262A35] text-xs font-medium rounded-md transition-colors cursor-pointer text-[#F1F5F9]"
+              >
+                {allMuted ? <VolumeX className="w-3.5 h-3.5 text-[#F59E0B]" /> : <Volume2 className="w-3.5 h-3.5 text-[#06B6D4]" />}
+                <span>{allMuted ? 'Unmute All' : 'Mute All'}</span>
+              </button>
+            </div>
+          )}
 
-        {/* Action Controls for Selected Surface */}
-        <div className="bg-[#141414] p-2.5 rounded border border-[#262626] flex flex-col gap-2">
-          <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-widest text-[#666] font-mono">
-            <span>SURFACE ACTIONS</span>
-            {activeLayer && <span className="text-[#00F0FF]">({activeLayer.name})</span>}
-          </div>
-
+          {/* Calibration Grid Override */}
           <button
             onClick={onToggleChecker}
-            className={`py-1.5 px-2 rounded text-xs font-mono font-bold transition cursor-pointer flex items-center justify-center gap-1.5 border ${
+            className={`w-full min-h-[40px] px-3 rounded-md text-xs font-medium transition-colors cursor-pointer flex items-center justify-center gap-2 border ${
               isCheckerActive
-                ? 'bg-[#00F0FF] text-black border-[#00F0FF] shadow-md shadow-[#00F0FF]/20'
-                : 'bg-[#1A1A1A] hover:bg-[#262626] text-white border-[#333]'
+                ? 'bg-[#06B6D4] text-[#060709] border-[#06B6D4] font-semibold'
+                : 'bg-[#181B22] hover:bg-[#222630] text-[#F1F5F9] border-[#262A35]'
             }`}
           >
-            🏁 Toggle Grid Pattern
+            <Grid className="w-3.5 h-3.5" />
+            <span>{isCheckerActive ? 'Disable Calibration Grid' : 'Calibration Grid Override'}</span>
           </button>
+        </section>
 
-          <div className="grid grid-cols-2 gap-1.5">
-            <button
-              onClick={onResetLayer}
-              disabled={!activeLayerId}
-              className="py-1.5 px-2 bg-[#1A1A1A] hover:bg-[#262626] text-[#00F0FF] border border-[#333] hover:border-[#00F0FF] rounded text-xs font-mono font-bold transition cursor-pointer flex items-center justify-center gap-1 disabled:opacity-30"
-            >
-              <RotateCcw className="w-3.5 h-3.5" /> Reset {mode}
-            </button>
-            <button
-              onClick={onDeleteLayer}
-              disabled={!activeLayerId}
-              className="py-1.5 px-2 bg-[#1A1A1A] hover:bg-[#262626] text-[#FF00F0] border border-[#333] hover:border-[#FF00F0] rounded text-xs font-mono font-bold transition cursor-pointer flex items-center justify-center gap-1 disabled:opacity-30"
-            >
-              <Trash2 className="w-3.5 h-3.5" /> Delete
-            </button>
+        {/* Section 4: Shortcuts & Maintenance */}
+        <section className="p-3 space-y-2.5">
+          <div className="space-y-1 text-xs text-[#94A3B8] leading-relaxed">
+            <div className="font-semibold text-[#CBD5E1] mb-1">Controls</div>
+            <div>Double-tap edge: Add point</div>
+            <div>Double-tap point: Curve / Linear</div>
+            <div>Tap point: Show delete popup</div>
+            <div>Drag point close: Merge & delete</div>
+            <div>2-finger pinch / drag: Zoom & pan</div>
+            <div>Ctrl+Z / 2-finger tap: Undo</div>
+            <div>Alt+Z / 3-finger tap: Redo</div>
+            <div>Hold Spacebar: Pan canvas</div>
+            <div>H or Esc: Hide / Show UI</div>
           </div>
 
           <button
             onClick={onClearAutoSave}
-            className="mt-1 py-1 px-2 border border-[#333] text-[#888] hover:text-white hover:border-[#666] bg-[#0F0F0F] rounded text-[10px] font-mono transition cursor-pointer text-center"
+            className="w-full min-h-[38px] px-3 rounded-md border border-[#262A35] text-xs font-medium text-[#94A3B8] hover:text-[#F43F5E] hover:border-[#F43F5E]/50 bg-[#0C0E12] transition-colors cursor-pointer"
           >
-            🗑️ Clear Auto-Saved Project
+            Reset Auto-Saved Workspace
           </button>
-        </div>
-
-        {/* Quick Instructions */}
-        <div className="p-2.5 bg-[#0F0F0F] border border-[#262626] rounded text-[10px] text-[#888] font-mono space-y-1">
-          <div className="font-bold text-[#00F0FF] uppercase tracking-widest text-[10px] mb-1">
-            CONTROLS:
-          </div>
-          <div>• <b>Double-Click Line:</b> Add Bezier point</div>
-          <div>• <b>Click Point:</b> Curve/Linear & Delete</div>
-          <div>• <b>Drag Blue/Pink Icon:</b> Rotate / Scale</div>
-          <div>• <b>2-Finger Touch:</b> Undo / 3-Finger Redo</div>
-          <div>• <b>Spacebar / ✋:</b> Pan Canvas</div>
-          <div>• <b>Projector Button:</b> Extended Display</div>
-        </div>
+        </section>
       </div>
-    </div>
+    </aside>
   );
 };

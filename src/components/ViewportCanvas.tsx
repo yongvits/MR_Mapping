@@ -1,19 +1,29 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import * as THREE from 'three';
+import { Magnet, Minus, Plus, RotateCcw } from 'lucide-react';
 import { AppMode, LayerData, MediaItem, PointData } from '../types';
 import {
-  evalCoons,
-  evalEdgeBezier,
-  getEdges,
+  buildCoonsGeometry,
   cubicBezier,
-  getClosestPointOnSegment,
+  evalEdgeBezier,
+  getEffectiveH1,
+  getEffectiveH2,
+  getInputFrameSize,
+  pointsToNodes,
 } from '../lib/bezierMath';
 import {
   createCheckerboardCanvas,
+  createCyberPulseCanvas,
   createSMPTEBarsCanvas,
   createTargetAlignmentCanvas,
-  createCyberPulseCanvas,
+  drawCyberPulseCanvas,
 } from '../lib/generators';
+import {
+  buildGeneratorTextures,
+  detectSoftwareWebGL,
+  disposeObject3DGroup,
+  ensureMediaTexture,
+} from '../lib/mediaUtils';
 import { FloatingNodeMenu } from './FloatingNodeMenu';
 
 interface ViewportCanvasProps {
@@ -21,6 +31,8 @@ interface ViewportCanvasProps {
   showGuides: boolean;
   isPanMode: boolean;
   isMultiSelect: boolean;
+  snapEnabled: boolean;
+  onToggleSnap: () => void;
   layers: LayerData[];
   activeLayerId: number | null;
   setActiveLayerId: (id: number) => void;
@@ -30,11 +42,22 @@ interface ViewportCanvasProps {
   onRecordStatusChange: (isRecording: boolean) => void;
   recordTriggerRef: React.MutableRefObject<(() => void) | null>;
   exportImageTriggerRef: React.MutableRefObject<(() => void) | null>;
-  onHistoryChange: () => void;
-  broadcastSync: (full?: boolean) => void;
+  onHistoryChange: (snapshotLayers: LayerData[], immediate?: boolean) => void;
+  broadcastSync: (full?: boolean, overrideLayers?: LayerData[]) => void;
   onUndo: () => void;
   onRedo: () => void;
+  onNotify: (text: string, kind?: 'info' | 'success' | 'warning' | 'error') => void;
   isUIHidden?: boolean;
+}
+
+interface TouchGestureState {
+  active: boolean;
+  maxFingers: number;
+  startTime: number;
+  moved: boolean;
+  prevDist: number;
+  prevMidX: number;
+  prevMidY: number;
 }
 
 export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
@@ -42,6 +65,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   showGuides,
   isPanMode,
   isMultiSelect,
+  snapEnabled,
+  onToggleSnap,
   layers,
   activeLayerId,
   setActiveLayerId,
@@ -55,34 +80,55 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   broadcastSync,
   onUndo,
   onRedo,
+  onNotify,
   isUIHidden = false,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const canvasHostRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.OrthographicCamera | null>(null);
+  const maxAnisoRef = useRef<number>(4);
 
   // Groups
   const outputGroupRef = useRef<THREE.Group>(new THREE.Group());
   const inputGroupRef = useRef<THREE.Group>(new THREE.Group());
-  const inputBgMeshRef = useRef<THREE.Mesh | null>(null);
+  const guideGroupRef = useRef<THREE.Group>(new THREE.Group());
+  const inputBgMeshRef = useRef<THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial> | null>(null);
 
-  // Textures
-  const checkerTextureRef = useRef<THREE.CanvasTexture | null>(null);
-  const generatorTexturesRef = useRef<Record<string, THREE.CanvasTexture>>({});
+  // Generator textures & reusable cyber canvas
+  const genBundleRef = useRef<ReturnType<typeof buildGeneratorTextures> | null>(null);
   const scaleIconTextureRef = useRef<THREE.CanvasTexture | null>(null);
   const rotateIconTextureRef = useRef<THREE.CanvasTexture | null>(null);
 
-  // Interactive State
+  // Interactive UI state
   const [selectedPointIndex, setSelectedPointIndex] = useState<number | null>(null);
   const [selectedPointPos, setSelectedPointPos] = useState<{ x: number; y: number } | null>(null);
+  const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({ w: 1280, h: 720 });
+  const [zoomPercent, setZoomPercent] = useState<number>(100);
+  const [contextLost, setContextLost] = useState<boolean>(false);
+  const [isRecordingState, setIsRecordingState] = useState<boolean>(false);
+  const [recordSeconds, setRecordSeconds] = useState<number>(0);
 
+  // Snap / merge preview state (in world coords)
+  const snapPreviewRef = useRef<{ pos: [number, number, number]; mode: 'snap' | 'merge' } | null>(null);
+
+  // Mutable refs for event handlers & animation loop
   const selectedNodesRef = useRef<number[]>([]);
   const isDraggingRef = useRef(false);
   const dragPartRef = useRef<string | null>(null);
-  const dragStartOffsetRef = useRef<THREE.Vector3>(new THREE.Vector3());
   const previousWorldPosRef = useRef<THREE.Vector3>(new THREE.Vector3());
   const dragLayerIdRef = useRef<number | null>(null);
+  const didMutateDuringDragRef = useRef<boolean>(false);
+  const latestLayersRef = useRef<LayerData[]>(layers);
+  const mediaPoolRef = useRef<Record<string, MediaItem>>(mediaPool);
+  const modeRef = useRef<AppMode>(mode);
+  const snapEnabledRef = useRef<boolean>(snapEnabled);
+
+  latestLayersRef.current = layers;
+  mediaPoolRef.current = mediaPool;
+  modeRef.current = mode;
+  snapEnabledRef.current = snapEnabled;
 
   const initialPtsRef = useRef<Array<{ pos: THREE.Vector3; h1: THREE.Vector3; h2: THREE.Vector3 }>>([]);
   const centerPointRef = useRef<THREE.Vector3>(new THREE.Vector3());
@@ -92,103 +138,179 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const panStartRef = useRef<THREE.Vector2>(new THREE.Vector2());
   const lastTapTimeRef = useRef(0);
   const lastHitNodeRef = useRef<{ layerId: number; pointIdx: number } | null>(null);
+
+  const touchGestureRef = useRef<TouchGestureState>({
+    active: false,
+    maxFingers: 0,
+    startTime: 0,
+    moved: false,
+    prevDist: 0,
+    prevMidX: 0,
+    prevMidY: 0,
+  });
+
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
-  const [isRecordingState, setIsRecordingState] = useState(false);
 
-  // Initialize Generator Textures
+  // Clear selection when switching layers or modes if index out of bounds
   useEffect(() => {
-    // Checker
-    const chCvs = createCheckerboardCanvas();
-    const chTex = new THREE.CanvasTexture(chCvs);
-    chTex.wrapS = THREE.RepeatWrapping;
-    chTex.wrapT = THREE.RepeatWrapping;
-    checkerTextureRef.current = chTex;
+    setSelectedPointIndex(null);
+    setSelectedPointPos(null);
+    selectedNodesRef.current = [];
+    snapPreviewRef.current = null;
+  }, [activeLayerId, mode]);
 
-    // SMPTE
-    const smpteCvs = createSMPTEBarsCanvas();
-    const smpteTex = new THREE.CanvasTexture(smpteCvs);
-    smpteTex.wrapS = THREE.RepeatWrapping;
-    smpteTex.wrapT = THREE.RepeatWrapping;
-    generatorTexturesRef.current['smpte'] = smpteTex;
+  // Recording elapsed timer
+  useEffect(() => {
+    if (!isRecordingState) {
+      setRecordSeconds(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setRecordSeconds((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isRecordingState]);
 
-    // Target
-    const targetCvs = createTargetAlignmentCanvas();
-    const targetTex = new THREE.CanvasTexture(targetCvs);
-    targetTex.wrapS = THREE.RepeatWrapping;
-    targetTex.wrapT = THREE.RepeatWrapping;
-    generatorTexturesRef.current['target'] = targetTex;
-
-    // Cyber
-    const cyberCvs = createCyberPulseCanvas(0);
-    const cyberTex = new THREE.CanvasTexture(cyberCvs);
-    cyberTex.wrapS = THREE.RepeatWrapping;
-    cyberTex.wrapT = THREE.RepeatWrapping;
-    generatorTexturesRef.current['cyber'] = cyberTex;
-
-    // Alias checkerboard keys
-    generatorTexturesRef.current['checkerboard'] = chTex;
-    generatorTexturesRef.current['checker'] = chTex;
-
-    // Gizmo Icons
-    const sCvs = document.createElement('canvas'); sCvs.width = 64; sCvs.height = 64;
-    const sCtx = sCvs.getContext('2d')!;
-    sCtx.fillStyle = '#ff33aa'; sCtx.fillRect(0,0,64,64);
-    sCtx.fillStyle = '#ffffff'; sCtx.font = 'bold 40px sans-serif'; sCtx.textAlign = 'center'; sCtx.textBaseline = 'middle';
-    sCtx.fillText('⤡', 32, 34);
-    scaleIconTextureRef.current = new THREE.CanvasTexture(sCvs);
-
-    const rCvs = document.createElement('canvas'); rCvs.width = 64; rCvs.height = 64;
-    const rCtx = rCvs.getContext('2d')!;
-    rCtx.fillStyle = '#00aaff'; rCtx.fillRect(0,0,64,64);
-    rCtx.fillStyle = '#ffffff'; rCtx.font = 'bold 36px sans-serif'; rCtx.textAlign = 'center'; rCtx.textBaseline = 'middle';
-    rCtx.fillText('↻', 32, 34);
-    rotateIconTextureRef.current = new THREE.CanvasTexture(rCvs);
+  const projectPointToScreen = useCallback((worldArr: [number, number, number]) => {
+    if (!containerRef.current || !cameraRef.current) return null;
+    const rect = containerRef.current.getBoundingClientRect();
+    const p = new THREE.Vector3().fromArray(worldArr).project(cameraRef.current);
+    return {
+      x: ((p.x + 1) / 2) * rect.width,
+      y: ((-p.y + 1) / 2) * rect.height,
+    };
   }, []);
 
-  const mediaPoolRef = useRef<Record<string, MediaItem>>(mediaPool);
-  useEffect(() => {
-    mediaPoolRef.current = mediaPool;
-  }, [mediaPool]);
+  const refreshSelectedPopupPosition = useCallback(() => {
+    if (selectedPointIndex === null || activeLayerId === null) return;
+    const ly = latestLayersRef.current.find((l) => l.id === activeLayerId);
+    if (!ly) return;
+    const pts = modeRef.current === 'OUTPUT' ? ly.outPoints : ly.inPoints;
+    const pt = pts[selectedPointIndex];
+    if (!pt) return;
+    const pos = projectPointToScreen(pt.pos);
+    if (pos) setSelectedPointPos(pos);
+  }, [activeLayerId, selectedPointIndex, projectPointToScreen]);
 
-  // Initialize Three.js Scene
+  // Initialize Three.js Scene ONCE inside dedicated canvasHostRef
   useEffect(() => {
-    if (!containerRef.current) return;
+    const host = canvasHostRef.current;
+    if (!host) return;
 
-    const width = containerRef.current.clientWidth;
-    const height = containerRef.current.clientHeight;
+    const isSoftwareGl = detectSoftwareWebGL();
+    const width = Math.max(1, host.clientWidth);
+    const height = Math.max(1, host.clientHeight);
     const aspect = width / height;
+    setContainerSize({ w: width, h: height });
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x050505);
+    scene.background = new THREE.Color(0x060709);
     sceneRef.current = scene;
 
     scene.add(outputGroupRef.current);
     scene.add(inputGroupRef.current);
+    scene.add(guideGroupRef.current);
 
     const camera = new THREE.OrthographicCamera(-10 * aspect, 10 * aspect, 10, -10, 0.1, 1000);
     camera.position.z = 100;
     cameraRef.current = camera;
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, preserveDrawingBuffer: true });
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !isSoftwareGl,
+      alpha: false,
+      preserveDrawingBuffer: true,
+      powerPreference: 'high-performance',
+    });
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.setSize(width, height);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    containerRef.current.appendChild(renderer.domElement);
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    maxAnisoRef.current = isSoftwareGl ? 1 : Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    host.appendChild(renderer.domElement);
     rendererRef.current = renderer;
 
-    // Input Background Mesh
+    // Context loss / restore resilience (important on tablets)
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      setContextLost(true);
+    };
+    const onContextRestored = () => {
+      setContextLost(false);
+    };
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost, false);
+    renderer.domElement.addEventListener('webglcontextrestored', onContextRestored, false);
+
+    // Generator textures (allocated once, reused every frame)
+    genBundleRef.current = buildGeneratorTextures(
+      {
+        checker: createCheckerboardCanvas,
+        smpte: createSMPTEBarsCanvas,
+        target: createTargetAlignmentCanvas,
+        cyber: createCyberPulseCanvas,
+      },
+      maxAnisoRef.current
+    );
+
+    // Crisp gizmo icons
+    const sCvs = document.createElement('canvas');
+    sCvs.width = 96;
+    sCvs.height = 96;
+    const sCtx = sCvs.getContext('2d')!;
+    sCtx.fillStyle = '#F43F5E';
+    sCtx.beginPath();
+    sCtx.roundRect(4, 4, 88, 88, 18);
+    sCtx.fill();
+    sCtx.strokeStyle = '#060709';
+    sCtx.lineWidth = 4;
+    sCtx.stroke();
+    sCtx.fillStyle = '#ffffff';
+    sCtx.font = 'bold 46px sans-serif';
+    sCtx.textAlign = 'center';
+    sCtx.textBaseline = 'middle';
+    sCtx.fillText('⤡', 48, 49);
+    const sTex = new THREE.CanvasTexture(sCvs);
+    sTex.colorSpace = THREE.SRGBColorSpace;
+    scaleIconTextureRef.current = sTex;
+
+    const rCvs = document.createElement('canvas');
+    rCvs.width = 96;
+    rCvs.height = 96;
+    const rCtx = rCvs.getContext('2d')!;
+    rCtx.fillStyle = '#06B6D4';
+    rCtx.beginPath();
+    rCtx.roundRect(4, 4, 88, 88, 18);
+    rCtx.fill();
+    rCtx.strokeStyle = '#060709';
+    rCtx.lineWidth = 4;
+    rCtx.stroke();
+    rCtx.fillStyle = '#060709';
+    rCtx.font = 'bold 46px sans-serif';
+    rCtx.textAlign = 'center';
+    rCtx.textBaseline = 'middle';
+    rCtx.fillText('↻', 48, 49);
+    const rTex = new THREE.CanvasTexture(rCvs);
+    rTex.colorSpace = THREE.SRGBColorSpace;
+    rotateIconTextureRef.current = rTex;
+
+    // Input mode background frame mesh
     const bgGeo = new THREE.PlaneGeometry(12, 12);
-    const bgMat = new THREE.MeshBasicMaterial({ color: 0x111111, side: THREE.DoubleSide, transparent: true });
+    const bgMat = new THREE.MeshBasicMaterial({
+      color: 0x111318,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.9,
+    });
     const bgMesh = new THREE.Mesh(bgGeo, bgMat);
     bgMesh.position.z = -1;
     inputGroupRef.current.add(bgMesh);
     inputBgMeshRef.current = bgMesh;
 
     const handleResize = () => {
-      if (!containerRef.current || !cameraRef.current || !rendererRef.current) return;
-      const w = containerRef.current.clientWidth;
-      const h = containerRef.current.clientHeight;
+      if (!canvasHostRef.current || !cameraRef.current || !rendererRef.current) return;
+      const w = Math.max(1, canvasHostRef.current.clientWidth);
+      const h = Math.max(1, canvasHostRef.current.clientHeight);
       const asp = w / h;
+      setContainerSize({ w, h });
       cameraRef.current.left = -10 * asp;
       cameraRef.current.right = 10 * asp;
       cameraRef.current.top = 10;
@@ -198,28 +320,38 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     };
 
     window.addEventListener('resize', handleResize);
+    const resizeObserver = new ResizeObserver(handleResize);
+    resizeObserver.observe(host);
 
-    // Animation Loop
-    let animId: number;
-    let time = 0;
-    const animate = () => {
-      animId = requestAnimationFrame(animate);
-      time += 0.016;
+    // Animation loop (software-WebGL safe pacing)
+    let animId = 0;
+    let disposed = false;
+    const startTime = performance.now();
 
-      // Update Cyber Pulse generator if active
-      if (generatorTexturesRef.current['cyber']) {
-        const cCvs = createCyberPulseCanvas(time);
-        generatorTexturesRef.current['cyber'].image = cCvs;
-        generatorTexturesRef.current['cyber'].needsUpdate = true;
+    const hasActiveCyber = () =>
+      latestLayersRef.current.some((ly) => {
+        if (ly.visible === false || !ly.mediaId) return false;
+        const m = mediaPoolRef.current[ly.mediaId];
+        return m?.type === 'generator' && (m.generatorType || '').toLowerCase() === 'cyber';
+      });
+
+    const tick = () => {
+      if (disposed) return;
+      const elapsed = (performance.now() - startTime) * 0.001;
+
+      // Update animated cyber pattern in place (only when visible)
+      if (genBundleRef.current && hasActiveCyber()) {
+        drawCyberPulseCanvas(genBundleRef.current.cyberCanvas, elapsed);
+        genBundleRef.current.map['cyber'].needsUpdate = true;
       }
 
-      // Render & Play Video textures
+      // Update video textures ONLY respecting userPaused state
       (Object.values(mediaPoolRef.current) as MediaItem[]).forEach((m) => {
-        if (m.type === 'video' && m.element && m.element instanceof HTMLVideoElement) {
-          if (m.element.paused) {
+        if (m.type === 'video' && m.element instanceof HTMLVideoElement) {
+          if (!m.userPaused && m.element.paused && m.element.readyState >= 2) {
             m.element.play().catch(() => {});
           }
-          if (m.texture) {
+          if (m.texture && m.element.readyState >= 2) {
             m.texture.needsUpdate = true;
           }
         }
@@ -228,307 +360,294 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       if (rendererRef.current && sceneRef.current && cameraRef.current) {
         rendererRef.current.render(sceneRef.current, cameraRef.current);
       }
+
+      if (isSoftwareGl) {
+        const gl = renderer.getContext() as WebGL2RenderingContext;
+        const sync = gl.fenceSync?.(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (sync) {
+          gl.flush();
+          const poll = () => {
+            if (disposed) {
+              gl.deleteSync(sync);
+              return;
+            }
+            const state = gl.getSyncParameter(sync, gl.SYNC_STATUS);
+            if (state === gl.UNSIGNALED) {
+              animId = window.setTimeout(poll, 5);
+            } else {
+              gl.deleteSync(sync);
+              animId = window.setTimeout(tick, 80);
+            }
+          };
+          animId = window.setTimeout(poll, 5);
+        } else {
+          animId = window.setTimeout(tick, 80);
+        }
+      } else {
+        animId = requestAnimationFrame(tick);
+      }
     };
-    animate();
+    tick();
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(animId);
+      window.clearTimeout(animId);
       window.removeEventListener('resize', handleResize);
-      if (rendererRef.current && rendererRef.current.domElement) {
-        rendererRef.current.domElement.remove();
-      }
+      resizeObserver.disconnect();
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
+
+      disposeObject3DGroup(outputGroupRef.current);
+      disposeObject3DGroup(inputGroupRef.current, false);
+      disposeObject3DGroup(guideGroupRef.current);
+      genBundleRef.current?.dispose();
+      sTex.dispose();
+      rTex.dispose();
+      renderer.dispose();
+      renderer.domElement.remove();
     };
   }, []);
 
-  // Ensure textures for media pool items
+  // Ensure textures exist for all media pool items
   useEffect(() => {
     (Object.values(mediaPool) as MediaItem[]).forEach((m) => {
-      if (m.type === 'video' && !m.texture) {
-        let vid: HTMLVideoElement;
-        if (m.element && m.element instanceof HTMLVideoElement) {
-          vid = m.element;
-        } else {
-          vid = document.createElement('video');
-          vid.crossOrigin = 'anonymous';
-          vid.loop = true;
-          vid.muted = true;
-          vid.defaultMuted = true;
-          vid.playsInline = true;
-          vid.autoplay = true;
-          vid.setAttribute('muted', '');
-          vid.setAttribute('playsinline', '');
-          vid.src = m.url;
-          m.element = vid;
-        }
-        vid.play().catch(() => {});
-        const tex = new THREE.VideoTexture(vid);
-        tex.minFilter = THREE.LinearFilter;
-        tex.magFilter = THREE.LinearFilter;
-        tex.format = THREE.RGBAFormat;
-        tex.colorSpace = THREE.SRGBColorSpace;
-        tex.wrapS = THREE.RepeatWrapping;
-        tex.wrapT = THREE.RepeatWrapping;
-        m.texture = tex;
-      } else if (m.type === 'image' && !m.texture && m.url) {
-        const tex = new THREE.TextureLoader().load(m.url);
-        tex.colorSpace = THREE.SRGBColorSpace;
-        tex.wrapS = THREE.RepeatWrapping;
-        tex.wrapT = THREE.RepeatWrapping;
-        m.texture = tex;
+      if (m.type === 'video' || m.type === 'image') {
+        ensureMediaTexture(m, maxAnisoRef.current);
       }
     });
   }, [mediaPool]);
 
-  // Update Input Background visibility & media
+  const resolveLayerTexture = useCallback(
+    (layer: LayerData | undefined): { texture: THREE.Texture | null; aspect: number } => {
+      if (isCheckerActive) {
+        return { texture: genBundleRef.current?.checker || null, aspect: 1.0 };
+      }
+      if (layer && layer.mediaId && mediaPool[layer.mediaId]) {
+        const m = mediaPool[layer.mediaId];
+        const aspect = m.aspect && isFinite(m.aspect) && m.aspect > 0.05 ? m.aspect : 1.0;
+        if (m.type === 'generator') {
+          const genKey = (m.generatorType || 'checkerboard').toLowerCase();
+          const tex = genBundleRef.current?.map[genKey] || genBundleRef.current?.checker || null;
+          return { texture: tex, aspect: genKey === 'smpte' ? 16 / 9 : 1.0 };
+        }
+        const tex = m.texture || ensureMediaTexture(m, maxAnisoRef.current);
+        return { texture: tex, aspect };
+      }
+      return { texture: null, aspect: 1.0 };
+    },
+    [isCheckerActive, mediaPool]
+  );
+
+  // Update INPUT background frame mesh
   useEffect(() => {
-    if (!inputBgMeshRef.current) return;
+    const bgMesh = inputBgMeshRef.current;
+    if (!bgMesh) return;
 
     if (mode === 'INPUT') {
       inputGroupRef.current.visible = true;
+      outputGroupRef.current.visible = false;
       const activeLayer = layers.find((l) => l.id === activeLayerId);
-      let tex: THREE.Texture | null = null;
-      let aspect = 1.0;
+      const { texture, aspect } = resolveLayerTexture(activeLayer);
+      const frame = getInputFrameSize(aspect);
 
-      if (isCheckerActive) {
-        tex = checkerTextureRef.current;
-      } else if (activeLayer && activeLayer.mediaId && mediaPool[activeLayer.mediaId]) {
-        const m = mediaPool[activeLayer.mediaId];
-        aspect = m.aspect || 1.0;
-        if (m.type === 'generator') {
-          const genKey = (m.generatorType || '').toLowerCase();
-          tex = generatorTexturesRef.current[genKey] || generatorTexturesRef.current['checkerboard'] || checkerTextureRef.current;
-        } else if (m.texture) {
-          tex = m.texture;
-        }
-      }
-
-      if (tex) {
-        inputBgMeshRef.current.material.map = tex;
-        inputBgMeshRef.current.material.color.setHex(0xffffff);
-        inputBgMeshRef.current.scale.set(1, 1 / (aspect || 1), 1);
+      bgMesh.scale.set(1, frame.height / frame.width, 1);
+      if (texture) {
+        bgMesh.material.map = texture;
+        bgMesh.material.color.setHex(0xffffff);
+        bgMesh.material.opacity = 0.42; // Dimmed source backing so active crop pops clearly
       } else {
-        inputBgMeshRef.current.material.map = null;
-        inputBgMeshRef.current.material.color.setHex(0x111111);
+        bgMesh.material.map = null;
+        bgMesh.material.color.setHex(0x111318);
+        bgMesh.material.opacity = 0.9;
       }
-      inputBgMeshRef.current.material.needsUpdate = true;
+      bgMesh.material.needsUpdate = true;
     } else {
       inputGroupRef.current.visible = false;
+      outputGroupRef.current.visible = true;
     }
-  }, [mode, activeLayerId, mediaPool, isCheckerActive, layers]);
+  }, [mode, activeLayerId, layers, resolveLayerTexture]);
 
-  // Render & Rebuild Three.js Layer Objects when `layers` state changes
+  // Rebuild dynamic layer meshes & guides (with full GPU disposal)
   useEffect(() => {
     if (!sceneRef.current) return;
 
-    // Clear previous dynamic meshes in groups
-    while (outputGroupRef.current.children.length > 0) {
-      outputGroupRef.current.remove(outputGroupRef.current.children[0]);
-    }
-    while (inputGroupRef.current.children.length > 1) {
-      // keep inputBgMesh
-      const child = inputGroupRef.current.children[1];
-      inputGroupRef.current.remove(child);
-    }
+    disposeObject3DGroup(outputGroupRef.current);
+    disposeObject3DGroup(inputGroupRef.current, true); // preserve inputBgMesh at index 0
+    disposeObject3DGroup(guideGroupRef.current);
 
-    const segments = 24;
+    const shouldRenderGuides = showGuides && !isRecordingState && !isUIHidden;
+    const zoom = cameraRef.current?.zoom || 1.0;
 
-    layers.forEach((layer) => {
+    layers.forEach((layer, layerIdx) => {
       if (layer.visible === false) return;
 
       const isActive = layer.id === activeLayerId;
-      const pts = mode === 'OUTPUT' ? layer.outPoints : layer.inPoints;
+      const isLocked = Boolean(layer.locked);
+      const { texture, aspect } = resolveLayerTexture(layer);
+      const { geometry, outEdges } = buildCoonsGeometry(layer, mode, aspect, 24);
 
-      // Build Coons patch plane geometry
-      const geo = new THREE.PlaneGeometry(1, 1, segments, segments);
-
-      // Material
       let mat: THREE.MeshBasicMaterial;
       if (layer.isMask) {
-        mat = new THREE.MeshBasicMaterial({ color: 0x000000, side: THREE.DoubleSide });
-      } else {
-        let tex: THREE.Texture | null = null;
-        if (isCheckerActive) {
-          tex = checkerTextureRef.current;
-        } else if (layer.mediaId && mediaPool[layer.mediaId]) {
-          const m = mediaPool[layer.mediaId];
-          if (m.type === 'generator') {
-            const genKey = (m.generatorType || '').toLowerCase();
-            tex = generatorTexturesRef.current[genKey] || generatorTexturesRef.current['checkerboard'] || checkerTextureRef.current;
-          } else if (m.texture) {
-            tex = m.texture;
-          }
-        }
-
         mat = new THREE.MeshBasicMaterial({
-          map: tex,
-          color: tex ? 0xffffff : 0x223344,
+          color: 0x000000,
+          side: THREE.DoubleSide,
+          transparent: mode === 'INPUT',
+          opacity: mode === 'INPUT' ? 0.72 : 1.0,
+        });
+      } else {
+        mat = new THREE.MeshBasicMaterial({
+          map: texture,
+          color: texture ? 0xffffff : 0x1e293b,
           side: THREE.DoubleSide,
           transparent: true,
           opacity: layer.opacity ?? 1.0,
+          blending: layer.blendMode === 'additive' ? THREE.AdditiveBlending : THREE.NormalBlending,
+          depthWrite: layer.blendMode !== 'additive',
         });
       }
 
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.z = (layer.isMask ? 5 : 0) + layer.id * 0.01;
+      const mesh = new THREE.Mesh(geometry, mat);
+      mesh.position.z = (layer.isMask ? 5 : 0) + layerIdx * 0.02;
       mesh.userData = { layerId: layer.id, type: 'body' };
 
-      // Coons patch vertex deformation
-      const nodesLike = pts.map((p) => ({
-        pos: new THREE.Vector3().fromArray(p.pos),
-        h1: new THREE.Vector3().fromArray(p.h1),
-        h2: new THREE.Vector3().fromArray(p.h2),
-        type: p.type,
-        isCorner: p.isCorner,
-      }));
+      const targetGroup = mode === 'OUTPUT' ? outputGroupRef.current : inputGroupRef.current;
+      targetGroup.add(mesh);
 
-      const edges = getEdges(nodesLike);
-      const posAttr = geo.attributes.position;
-      const uvAttr = geo.attributes.uv;
-      const wVerts = segments + 1;
-
-      for (let i = 0; i < posAttr.count; i++) {
-        const ix = i % wVerts;
-        const iy = Math.floor(i / wVerts);
-        const u = ix / segments;
-        const v = 1 - iy / segments;
-
-        const basePos = evalCoons(edges, u, v);
-        posAttr.setXYZ(i, basePos.x, basePos.y, 0);
-
-        if (!layer.isMask) {
-          uvAttr.setXY(i, u, v);
-        }
-      }
-      posAttr.needsUpdate = true;
-      uvAttr.needsUpdate = true;
-      geo.computeBoundingSphere();
-
-      if (mode === 'OUTPUT') {
-        outputGroupRef.current.add(mesh);
-      } else {
-        // Input mode: Add actual textured mesh
-        inputGroupRef.current.add(mesh);
-
-        // Highlight tint overlay if active
-        if (isActive && shouldRenderGuides) {
-          const activeOverlayMat = new THREE.MeshBasicMaterial({
-            color: 0x00f0ff,
-            transparent: true,
-            opacity: 0.15,
-            side: THREE.DoubleSide,
-          });
-          const activeOverlayMesh = new THREE.Mesh(geo.clone(), activeOverlayMat);
-          activeOverlayMesh.position.z = mesh.position.z + 0.001;
-          activeOverlayMesh.userData = { layerId: layer.id, type: 'body' };
-          inputGroupRef.current.add(activeOverlayMesh);
-        }
+      // Subtle active tint overlay in INPUT mode (only when guides visible)
+      if (mode === 'INPUT' && isActive && shouldRenderGuides) {
+        const overlayGeo = geometry.clone();
+        const overlayMat = new THREE.MeshBasicMaterial({
+          color: layer.isMask ? 0xf43f5e : 0x06b6d4,
+          transparent: true,
+          opacity: 0.14,
+          side: THREE.DoubleSide,
+          depthTest: false,
+        });
+        const overlayMesh = new THREE.Mesh(overlayGeo, overlayMat);
+        overlayMesh.position.z = mesh.position.z + 0.005;
+        overlayMesh.renderOrder = 15;
+        overlayMesh.userData = { layerId: layer.id, type: 'body' };
+        guideGroupRef.current.add(overlayMesh);
       }
 
-      const shouldRenderGuides = showGuides && !isRecordingState && !isUIHidden;
-
-      // Wireframes & Points (Only when showGuides is enabled)
+      // Wireframes, nodes, Bezier handles, and transform gizmos
       if (shouldRenderGuides) {
-        // Perimeter Wire
         const wirePts: THREE.Vector3[] = [];
-        const addWireEdge = (e: any) => {
-          for (let k = 0; k <= 20; k++) wirePts.push(evalEdgeBezier(e, k / 20));
+        const addEdge = (edge: any[]) => {
+          for (let k = 0; k <= 24; k++) {
+            wirePts.push(evalEdgeBezier(edge, k / 24));
+          }
         };
-        addWireEdge(edges.T);
-        addWireEdge(edges.R);
-        addWireEdge(edges.B);
-        addWireEdge(edges.L);
+        addEdge(outEdges.T);
+        addEdge(outEdges.R);
+        addEdge(outEdges.B);
+        addEdge(outEdges.L);
 
         const wireGeo = new THREE.BufferGeometry().setFromPoints(wirePts);
+        const wireColor = isActive
+          ? isLocked
+            ? 0xf59e0b
+            : layer.isMask
+            ? 0xf43f5e
+            : 0x06b6d4
+          : 0x475569;
+
         const wireMat = new THREE.LineBasicMaterial({
-          color: isActive
-            ? layer.isMask
-              ? 0xff3366
-              : 0x00ffaa
-            : 0x666666,
-          linewidth: isActive ? 2 : 1,
+          color: wireColor,
+          depthTest: false,
+          transparent: !isActive,
+          opacity: isActive ? 1.0 : 0.7,
         });
         const wire = new THREE.Line(wireGeo, wireMat);
-        wire.renderOrder = 20;
+        wire.renderOrder = isActive ? 30 : 20;
+        guideGroupRef.current.add(wire);
 
-        if (mode === 'OUTPUT') outputGroupRef.current.add(wire);
-        else inputGroupRef.current.add(wire);
+        // Internal subdivision hint lines on active layer in OUTPUT mode
+        if (isActive && !isLocked && !layer.isMask) {
+          const pts = mode === 'OUTPUT' ? layer.outPoints : layer.inPoints;
 
-        // Control Points (if active)
-        if (isActive) {
           pts.forEach((p, pIdx) => {
             const pPos = new THREE.Vector3().fromArray(p.pos);
             const isSelected = selectedNodesRef.current.includes(pIdx);
+            const invScale = Math.max(0.25, Math.min(2.2, 1 / zoom));
 
             const pGeo = p.isCorner
-              ? new THREE.PlaneGeometry(0.5, 0.5)
-              : new THREE.CircleGeometry(0.28, 16);
+              ? new THREE.PlaneGeometry(0.54 * invScale, 0.54 * invScale)
+              : new THREE.CircleGeometry(0.32 * invScale, 20);
 
-            let color = p.type === 'linear' ? 0xffcc00 : 0x00aaff;
-            if (isSelected) color = 0xff3366;
+            let nodeColor = p.type === 'linear' ? 0xf59e0b : 0x06b6d4;
+            if (isSelected) nodeColor = 0xf43f5e;
 
             const pMesh = new THREE.Mesh(
               pGeo,
-              new THREE.MeshBasicMaterial({ color, depthTest: false })
+              new THREE.MeshBasicMaterial({ color: nodeColor, depthTest: false })
             );
             pMesh.position.copy(pPos);
             pMesh.renderOrder = 1000;
             pMesh.userData = { layerId: layer.id, pointIdx: pIdx, part: 'node' };
+            guideGroupRef.current.add(pMesh);
 
-            if (mode === 'OUTPUT') outputGroupRef.current.add(pMesh);
-            else inputGroupRef.current.add(pMesh);
+            // Outer contrast ring on selected node
+            if (isSelected) {
+              const ringGeo = new THREE.RingGeometry(0.46 * invScale, 0.58 * invScale, 24);
+              const ringMat = new THREE.MeshBasicMaterial({
+                color: 0xffffff,
+                depthTest: false,
+                side: THREE.DoubleSide,
+              });
+              const ring = new THREE.Mesh(ringGeo, ringMat);
+              ring.position.copy(pPos);
+              ring.renderOrder = 999;
+              guideGroupRef.current.add(ring);
+            }
 
-            // Bezier Handles ONLY if node is set to curve/smooth
+            // Bezier Handles ONLY when point is Curve ('smooth')
             if (p.type === 'smooth') {
               const pPrev = pts[(pIdx - 1 + pts.length) % pts.length];
               const pNext = pts[(pIdx + 1) % pts.length];
-              const pPrevPos = new THREE.Vector3().fromArray(pPrev.pos);
-              const pNextPos = new THREE.Vector3().fromArray(pNext.pos);
-
-              let h1Vec: THREE.Vector3;
-              if (Math.abs(p.h1[0]) > 0.0001 || Math.abs(p.h1[1]) > 0.0001 || Math.abs(p.h1[2]) > 0.0001) {
-                h1Vec = new THREE.Vector3().fromArray(p.h1);
-              } else {
-                h1Vec = pPrevPos.clone().sub(pPos).multiplyScalar(1 / 3);
-              }
-
-              let h2Vec: THREE.Vector3;
-              if (Math.abs(p.h2[0]) > 0.0001 || Math.abs(p.h2[1]) > 0.0001 || Math.abs(p.h2[2]) > 0.0001) {
-                h2Vec = new THREE.Vector3().fromArray(p.h2);
-              } else {
-                h2Vec = pNextPos.clone().sub(pPos).multiplyScalar(1 / 3);
-              }
+              const nodes = pointsToNodes([pPrev, p, pNext]);
+              const h1Vec = getEffectiveH1(nodes[1], nodes[0]);
+              const h2Vec = getEffectiveH2(nodes[1], nodes[2]);
 
               const h1Pos = pPos.clone().add(h1Vec);
               const h2Pos = pPos.clone().add(h2Vec);
 
-              const hMat1 = new THREE.MeshBasicMaterial({ color: 0x00f0ff, depthTest: false });
-              const hMat2 = new THREE.MeshBasicMaterial({ color: 0xff00f0, depthTest: false });
-
-              const c1 = new THREE.Mesh(new THREE.CircleGeometry(0.22, 16), hMat1);
-              c1.position.copy(h1Pos);
-              c1.userData = { layerId: layer.id, pointIdx: pIdx, part: 'ctrl1' };
-              c1.renderOrder = 1001;
-
-              const c2 = new THREE.Mesh(new THREE.CircleGeometry(0.22, 16), hMat2);
-              c2.position.copy(h2Pos);
-              c2.userData = { layerId: layer.id, pointIdx: pIdx, part: 'ctrl2' };
-              c2.renderOrder = 1001;
-
               const lLineGeo = new THREE.BufferGeometry().setFromPoints([pPos, h1Pos, pPos, h2Pos]);
-              const lLineMat = new THREE.LineBasicMaterial({ color: 0x00f0ff, transparent: true, opacity: 0.75 });
+              const lLineMat = new THREE.LineBasicMaterial({
+                color: 0x06b6d4,
+                transparent: true,
+                opacity: 0.85,
+                depthTest: false,
+              });
               const lLine = new THREE.LineSegments(lLineGeo, lLineMat);
-              lLine.renderOrder = 999;
+              lLine.renderOrder = 998;
+              guideGroupRef.current.add(lLine);
 
-              if (mode === 'OUTPUT') {
-                outputGroupRef.current.add(c1, c2, lLine);
-              } else {
-                inputGroupRef.current.add(c1, c2, lLine);
-              }
+              const c1 = new THREE.Mesh(
+                new THREE.CircleGeometry(0.24 * invScale, 16),
+                new THREE.MeshBasicMaterial({ color: 0x22d3ee, depthTest: false })
+              );
+              c1.position.copy(h1Pos);
+              c1.renderOrder = 1002;
+              c1.userData = { layerId: layer.id, pointIdx: pIdx, part: 'ctrl1' };
+
+              const c2 = new THREE.Mesh(
+                new THREE.CircleGeometry(0.24 * invScale, 16),
+                new THREE.MeshBasicMaterial({ color: 0xfb7185, depthTest: false })
+              );
+              c2.position.copy(h2Pos);
+              c2.renderOrder = 1002;
+              c2.userData = { layerId: layer.id, pointIdx: pIdx, part: 'ctrl2' };
+
+              guideGroupRef.current.add(c1, c2);
             }
           });
 
-          // Scale & Rotate Gizmos
-          let minX = Infinity, maxX = -Infinity, minY = Infinity;
+          // Scale & Rotate Gizmos (attached near active shape bounds)
+          let minX = Infinity;
+          let maxX = -Infinity;
+          let minY = Infinity;
           pts.forEach((p) => {
             if (p.pos[0] < minX) minX = p.pos[0];
             if (p.pos[0] > maxX) maxX = p.pos[0];
@@ -536,82 +655,142 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           });
 
           if (scaleIconTextureRef.current && rotateIconTextureRef.current) {
+            const invScale = Math.max(0.35, Math.min(2.0, 1 / zoom));
+            const size = 1.25 * invScale;
+            const offset = 1.45 * invScale;
+
             const scaleMesh = new THREE.Mesh(
-              new THREE.PlaneGeometry(1.2, 1.2),
-              new THREE.MeshBasicMaterial({ map: scaleIconTextureRef.current, transparent: true, depthTest: false })
+              new THREE.PlaneGeometry(size, size),
+              new THREE.MeshBasicMaterial({
+                map: scaleIconTextureRef.current,
+                transparent: true,
+                depthTest: false,
+              })
             );
-            scaleMesh.position.set(maxX + 1.5, minY - 1.5, 10);
+            scaleMesh.position.set(maxX + offset, minY - offset, 10);
             scaleMesh.renderOrder = 1005;
             scaleMesh.userData = { layerId: layer.id, part: 'scale' };
 
             const rotateMesh = new THREE.Mesh(
-              new THREE.PlaneGeometry(1.2, 1.2),
-              new THREE.MeshBasicMaterial({ map: rotateIconTextureRef.current, transparent: true, depthTest: false })
+              new THREE.PlaneGeometry(size, size),
+              new THREE.MeshBasicMaterial({
+                map: rotateIconTextureRef.current,
+                transparent: true,
+                depthTest: false,
+              })
             );
-            rotateMesh.position.set(minX - 1.5, minY - 1.5, 10);
+            rotateMesh.position.set(minX - offset, minY - offset, 10);
             rotateMesh.renderOrder = 1005;
             rotateMesh.userData = { layerId: layer.id, part: 'rotate' };
 
-            if (mode === 'OUTPUT') outputGroupRef.current.add(scaleMesh, rotateMesh);
-            else inputGroupRef.current.add(scaleMesh, rotateMesh);
+            guideGroupRef.current.add(scaleMesh, rotateMesh);
           }
+        } else if (isActive && !isLocked && layer.isMask) {
+          // Mask layers also get nodes, handles, and gizmos
+          const pts = mode === 'OUTPUT' ? layer.outPoints : layer.inPoints;
+          const invScale = Math.max(0.25, Math.min(2.2, 1 / zoom));
+
+          pts.forEach((p, pIdx) => {
+            const pPos = new THREE.Vector3().fromArray(p.pos);
+            const isSelected = selectedNodesRef.current.includes(pIdx);
+            const pGeo = p.isCorner
+              ? new THREE.PlaneGeometry(0.54 * invScale, 0.54 * invScale)
+              : new THREE.CircleGeometry(0.32 * invScale, 20);
+            const nodeColor = isSelected ? 0xffffff : p.type === 'linear' ? 0xf59e0b : 0xf43f5e;
+            const pMesh = new THREE.Mesh(
+              pGeo,
+              new THREE.MeshBasicMaterial({ color: nodeColor, depthTest: false })
+            );
+            pMesh.position.copy(pPos);
+            pMesh.renderOrder = 1000;
+            pMesh.userData = { layerId: layer.id, pointIdx: pIdx, part: 'node' };
+            guideGroupRef.current.add(pMesh);
+
+            if (p.type === 'smooth') {
+              const pPrev = pts[(pIdx - 1 + pts.length) % pts.length];
+              const pNext = pts[(pIdx + 1) % pts.length];
+              const nodes = pointsToNodes([pPrev, p, pNext]);
+              const h1Pos = pPos.clone().add(getEffectiveH1(nodes[1], nodes[0]));
+              const h2Pos = pPos.clone().add(getEffectiveH2(nodes[1], nodes[2]));
+
+              const lLine = new THREE.LineSegments(
+                new THREE.BufferGeometry().setFromPoints([pPos, h1Pos, pPos, h2Pos]),
+                new THREE.LineBasicMaterial({ color: 0xf43f5e, transparent: true, opacity: 0.85, depthTest: false })
+              );
+              lLine.renderOrder = 998;
+              const c1 = new THREE.Mesh(
+                new THREE.CircleGeometry(0.24 * invScale, 16),
+                new THREE.MeshBasicMaterial({ color: 0x22d3ee, depthTest: false })
+              );
+              c1.position.copy(h1Pos);
+              c1.renderOrder = 1002;
+              c1.userData = { layerId: layer.id, pointIdx: pIdx, part: 'ctrl1' };
+              const c2 = new THREE.Mesh(
+                new THREE.CircleGeometry(0.24 * invScale, 16),
+                new THREE.MeshBasicMaterial({ color: 0xfb7185, depthTest: false })
+              );
+              c2.position.copy(h2Pos);
+              c2.renderOrder = 1002;
+              c2.userData = { layerId: layer.id, pointIdx: pIdx, part: 'ctrl2' };
+              guideGroupRef.current.add(lLine, c1, c2);
+            }
+          });
         }
       }
     });
-  }, [layers, activeLayerId, mode, showGuides, mediaPool, isCheckerActive, isRecordingState, isUIHidden]);
 
-  // Export Screenshot PNG
+    // Snap / Merge visual indicator ring
+    if (shouldRenderGuides && snapPreviewRef.current) {
+      const invScale = Math.max(0.3, Math.min(2.0, 1 / zoom));
+      const { pos, mode: snapMode } = snapPreviewRef.current;
+      const ringGeo = new THREE.RingGeometry(0.62 * invScale, 0.78 * invScale, 32);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: snapMode === 'merge' ? 0xf43f5e : 0x06b6d4,
+        side: THREE.DoubleSide,
+        depthTest: false,
+      });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.position.set(pos[0], pos[1], 12);
+      ring.renderOrder = 1100;
+      guideGroupRef.current.add(ring);
+    }
+  }, [layers, activeLayerId, mode, showGuides, resolveLayerTexture, isRecordingState, isUIHidden, zoomPercent]);
+
+  // Export Clean PNG Screenshot (zero guides/UI)
   useEffect(() => {
     exportImageTriggerRef.current = () => {
       if (!rendererRef.current || !sceneRef.current || !cameraRef.current) return;
-
-      const hiddenObjects: THREE.Object3D[] = [];
-      const hideGuidesInGroup = (group: THREE.Group) => {
-        group.children.forEach((child) => {
-          if (
-            child.userData?.part ||
-            child instanceof THREE.Line ||
-            child instanceof THREE.LineSegments ||
-            (child.userData?.type === 'body' && child !== group.children[0])
-          ) {
-            if (child.visible) {
-              child.visible = false;
-              hiddenObjects.push(child);
-            }
-          }
-        });
-      };
-
-      hideGuidesInGroup(outputGroupRef.current);
-      hideGuidesInGroup(inputGroupRef.current);
-
+      const prevGuideVis = guideGroupRef.current.visible;
+      guideGroupRef.current.visible = false;
       rendererRef.current.render(sceneRef.current, cameraRef.current);
       const dataURL = rendererRef.current.domElement.toDataURL('image/png');
-
-      hiddenObjects.forEach((obj) => {
-        obj.visible = true;
-      });
+      guideGroupRef.current.visible = prevGuideVis;
       rendererRef.current.render(sceneRef.current, cameraRef.current);
 
       const a = document.createElement('a');
       a.href = dataURL;
       a.download = `MR_Mapping_${Date.now()}.png`;
       a.click();
+      onNotify('Saved clean PNG snapshot (guides hidden)', 'success');
     };
-  }, []);
+  }, [exportImageTriggerRef, onNotify]);
 
-  // Export Video Recording (MediaRecorder API)
+  // Export Clean Video Recording (guides hidden automatically)
   useEffect(() => {
     recordTriggerRef.current = () => {
       if (!rendererRef.current) return;
 
       if (!isRecordingState) {
+        if (typeof MediaRecorder === 'undefined') {
+          onNotify('Video recording is not supported in this browser.', 'error');
+          return;
+        }
         recordedChunksRef.current = [];
         const canvas = rendererRef.current.domElement;
         const stream = canvas.captureStream(60);
 
-        const types = ['video/mp4', 'video/webm;codecs=vp9', 'video/webm'];
-        let mimeType = types.find((t) => MediaRecorder.isTypeSupported(t)) || 'video/webm';
+        const types = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
+        const mimeType = types.find((t) => MediaRecorder.isTypeSupported(t)) || 'video/webm';
 
         try {
           const mr = new MediaRecorder(stream, { mimeType });
@@ -626,15 +805,18 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
             a.download = `MR_Mapping_Record_${Date.now()}.${ext}`;
             a.click();
-            URL.revokeObjectURL(url);
+            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+            onNotify('Video saved (guides & UI hidden during recording)', 'success');
           };
 
           mr.start();
           mediaRecorderRef.current = mr;
           setIsRecordingState(true);
           onRecordStatusChange(true);
-        } catch (e) {
-          console.error('Video recording failed:', e);
+          onNotify('Recording clean output (UI & guides hidden)', 'info');
+        } catch (err) {
+          console.error('Video recording failed:', err);
+          onNotify('Could not start video recording.', 'error');
         }
       } else {
         if (mediaRecorderRef.current) {
@@ -645,63 +827,80 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         onRecordStatusChange(false);
       }
     };
-  }, [isRecordingState]);
+  }, [isRecordingState, onRecordStatusChange, onNotify, recordTriggerRef]);
 
-  // Nudge selected node(s) by dx, dy
-  const handleNudgePoint = (dx: number, dy: number) => {
-    if (!activeLayerId || selectedNodesRef.current.length === 0) return;
+  // Nudge selected node(s)
+  const handleNudgePoint = useCallback(
+    (dx: number, dy: number) => {
+      if (activeLayerId === null || selectedNodesRef.current.length === 0) return;
+      const activeLayer = latestLayersRef.current.find((l) => l.id === activeLayerId);
+      if (!activeLayer || activeLayer.locked) return;
 
-    const newLayers = layers.map((ly) => {
-      if (ly.id === activeLayerId) {
-        const outPts = [...ly.outPoints];
-        const inPts = [...ly.inPoints];
-        const targetPts = mode === 'OUTPUT' ? outPts : inPts;
+      const newLayers = latestLayersRef.current.map((ly) => {
+        if (ly.id !== activeLayerId) return ly;
+        const targetPts = modeRef.current === 'OUTPUT' ? [...ly.outPoints] : [...ly.inPoints];
+        const updated = targetPts.map((p, idx) =>
+          selectedNodesRef.current.includes(idx)
+            ? { ...p, pos: [p.pos[0] + dx, p.pos[1] + dy, p.pos[2]] as [number, number, number] }
+            : p
+        );
+        return modeRef.current === 'OUTPUT' ? { ...ly, outPoints: updated } : { ...ly, inPoints: updated };
+      });
 
-        const updated = targetPts.map((p, idx) => {
-          if (selectedNodesRef.current.includes(idx)) {
-            return {
-              ...p,
-              pos: [p.pos[0] + dx, p.pos[1] + dy, p.pos[2]] as [number, number, number],
-            };
-          }
-          return p;
-        });
+      updateLayers(newLayers);
+      onHistoryChange(newLayers);
+      broadcastSync(false, newLayers);
 
-        return mode === 'OUTPUT' ? { ...ly, outPoints: updated } : { ...ly, inPoints: updated };
+      if (selectedPointIndex !== null) {
+        const updatedLayer = newLayers.find((l) => l.id === activeLayerId);
+        const pts = updatedLayer ? (modeRef.current === 'OUTPUT' ? updatedLayer.outPoints : updatedLayer.inPoints) : null;
+        if (pts && pts[selectedPointIndex]) {
+          const pos = projectPointToScreen(pts[selectedPointIndex].pos);
+          if (pos) setSelectedPointPos(pos);
+        }
       }
-      return ly;
+    },
+    [activeLayerId, selectedPointIndex, updateLayers, onHistoryChange, broadcastSync, projectPointToScreen]
+  );
+
+  // Delete currently selected point
+  const handleDeleteNode = useCallback(() => {
+    const activeLayer = latestLayersRef.current.find((l) => l.id === activeLayerId);
+    if (!activeLayer || activeLayer.locked || selectedPointIndex === null) return;
+    const targetPts = modeRef.current === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
+    if (targetPts.length <= 3) {
+      onNotify('A surface must keep at least 3 points.', 'warning');
+      return;
+    }
+
+    const newLayers = latestLayersRef.current.map((ly) => {
+      if (ly.id !== activeLayer.id) return ly;
+      const outPts = [...ly.outPoints];
+      const inPts = [...ly.inPoints];
+      outPts.splice(selectedPointIndex, 1);
+      inPts.splice(selectedPointIndex, 1);
+      return { ...ly, outPoints: outPts, inPoints: inPts };
     });
 
+    setSelectedPointIndex(null);
+    setSelectedPointPos(null);
+    selectedNodesRef.current = [];
+    snapPreviewRef.current = null;
     updateLayers(newLayers);
-    onHistoryChange();
-    broadcastSync(false);
+    onHistoryChange(newLayers, true);
+    broadcastSync(true, newLayers);
+  }, [activeLayerId, selectedPointIndex, updateLayers, onHistoryChange, broadcastSync, onNotify]);
 
-    // Update popover screen position
-    if (containerRef.current && cameraRef.current && activeLayer && selectedPointIndex !== null) {
-      const pts = mode === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
-      if (pts[selectedPointIndex]) {
-        const pPos = new THREE.Vector3().fromArray(pts[selectedPointIndex].pos);
-        pPos.x += dx; pPos.y += dy;
-        const rect = containerRef.current.getBoundingClientRect();
-        const proj = pPos.clone().project(cameraRef.current);
-        setSelectedPointPos({
-          x: ((proj.x + 1) / 2) * rect.width,
-          y: ((-proj.y + 1) / 2) * rect.height,
-        });
-      }
-    }
-  };
-
-  // Keyboard Navigation / Arrow Key Nudge Listener
+  // Arrow keys & Delete shortcut for selected point
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      // Ignore key events if focused on input elements
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)) return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
       if (selectedNodesRef.current.length > 0 && activeLayerId !== null) {
         let step = 0.05;
-        if (e.shiftKey) step = 0.2;
-        if (e.altKey) step = 0.005;
+        if (e.shiftKey) step = 0.25;
+        if (e.altKey) step = 0.01;
 
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
@@ -715,20 +914,64 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         } else if (e.key === 'ArrowDown') {
           e.preventDefault();
           handleNudgePoint(0, -step);
+        } else if (e.key === 'Delete' || e.key === 'Backspace') {
+          e.preventDefault();
+          handleDeleteNode();
         }
       }
     };
-
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeLayerId, layers, mode]);
+  }, [activeLayerId, handleNudgePoint, handleDeleteNode]);
 
-  // Raycasting & Pointer Handlers
-  const getNDCPos = (e: React.MouseEvent | React.TouchEvent | MouseEvent | TouchEvent) => {
+  // Toggle linear <-> smooth (curve) on double-click
+  const toggleNodeTypeAtIndex = (targetLayerId: number, pointIndex: number) => {
+    const targetLayer = latestLayersRef.current.find((l) => l.id === targetLayerId);
+    if (!targetLayer || targetLayer.locked) return;
+
+    const newLayers = latestLayersRef.current.map((ly) => {
+      if (ly.id !== targetLayerId) return ly;
+      const outPts = [...ly.outPoints];
+      const inPts = [...ly.inPoints];
+      const targetPts = modeRef.current === 'OUTPUT' ? outPts : inPts;
+      const p = targetPts[pointIndex];
+      if (!p) return ly;
+
+      const newType = p.type === 'linear' ? 'smooth' : 'linear';
+      const pPos = new THREE.Vector3().fromArray(p.pos);
+      const pPrevPos = new THREE.Vector3().fromArray(targetPts[(pointIndex - 1 + targetPts.length) % targetPts.length].pos);
+      const pNextPos = new THREE.Vector3().fromArray(targetPts[(pointIndex + 1) % targetPts.length].pos);
+
+      const defaultH1 = pPrevPos.clone().sub(pPos).multiplyScalar(1 / 3).toArray() as [number, number, number];
+      const defaultH2 = pNextPos.clone().sub(pPos).multiplyScalar(1 / 3).toArray() as [number, number, number];
+
+      targetPts[pointIndex] = {
+        ...p,
+        type: newType,
+        h1: newType === 'smooth' ? defaultH1 : [0, 0, 0],
+        h2: newType === 'smooth' ? defaultH2 : [0, 0, 0],
+      };
+
+      return { ...ly, outPoints: outPts, inPoints: inPts };
+    });
+
+    updateLayers(newLayers);
+    onHistoryChange(newLayers, true);
+    broadcastSync(true, newLayers);
+    onNotify(
+      (modeRef.current === 'OUTPUT'
+        ? newLayers.find((l) => l.id === targetLayerId)?.outPoints[pointIndex]?.type
+        : newLayers.find((l) => l.id === targetLayerId)?.inPoints[pointIndex]?.type) === 'smooth'
+        ? 'Point set to Curve (Bezier handles enabled)'
+        : 'Point set to Linear',
+      'info'
+    );
+  };
+
+  // Coordinate helpers
+  const getNDCFromClient = (clientX: number, clientY: number) => {
     if (!containerRef.current) return new THREE.Vector2();
     const rect = containerRef.current.getBoundingClientRect();
-    const clientX = 'touches' in e ? e.touches[0].clientX : (e as MouseEvent).clientX;
-    const clientY = 'touches' in e ? e.touches[0].clientY : (e as MouseEvent).clientY;
     return new THREE.Vector2(
       ((clientX - rect.left) / rect.width) * 2 - 1,
       -((clientY - rect.top) / rect.height) * 2 + 1
@@ -744,8 +987,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     return target;
   };
 
-  const handlePointerDown = (e: React.MouseEvent | React.TouchEvent) => {
-    const ndc = getNDCPos(e);
+  const startSinglePointer = (clientX: number, clientY: number, isTouch: boolean) => {
+    const ndc = getNDCFromClient(clientX, clientY);
     const wp = getWorldPos(ndc);
 
     if (isPanMode) {
@@ -758,71 +1001,97 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     if (!cameraRef.current) return;
 
     const zoom = cameraRef.current.zoom || 1.0;
-    const hitRadiusWorld = 1.5 / zoom; // Generous world hit radius based on zoom level
+    const hitRadiusWorld = (isTouch ? 1.85 : 1.15) / zoom;
+    const activeLayer = latestLayersRef.current.find((l) => l.id === activeLayerId);
 
-    const activeLayer = layers.find((l) => l.id === activeLayerId);
-    let bestProximityHit: { layerId: number; pointIdx: number; part: string; dist: number } | null = null;
+    // 1. Check Transform Gizmos on active unlocked layer first
+    if (activeLayer && !activeLayer.locked && showGuides && !isUIHidden) {
+      const raycaster = new THREE.Raycaster();
+      raycaster.setFromCamera(ndc, cameraRef.current);
+      const gizmoHits = raycaster.intersectObjects(guideGroupRef.current.children, false);
+      const gizmo = gizmoHits.find(
+        (h) => h.object.userData?.part === 'scale' || h.object.userData?.part === 'rotate'
+      );
+      if (gizmo) {
+        const part = gizmo.object.userData.part as string;
+        const pts = modeRef.current === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
+        const center = new THREE.Vector3();
+        pts.forEach((p) => center.add(new THREE.Vector3().fromArray(p.pos)));
+        center.divideScalar(pts.length);
+        centerPointRef.current.copy(center);
 
-    // 1. Check active layer control handles & nodes with proximity
-    if (activeLayer) {
-      const pts = mode === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
+        initialPtsRef.current = pts.map((p) => ({
+          pos: new THREE.Vector3().fromArray(p.pos).sub(center),
+          h1: new THREE.Vector3().fromArray(p.h1),
+          h2: new THREE.Vector3().fromArray(p.h2),
+        }));
+
+        if (part === 'scale') {
+          initialScaleDistRef.current = Math.max(0.05, wp.distanceTo(center));
+        } else {
+          initialRotateAngleRef.current = Math.atan2(wp.y - center.y, wp.x - center.x);
+        }
+
+        dragLayerIdRef.current = activeLayer.id;
+        isDraggingRef.current = true;
+        dragPartRef.current = part;
+        didMutateDuringDragRef.current = false;
+        previousWorldPosRef.current.copy(wp);
+        return;
+      }
+    }
+
+    // 2. Proximity check for Bezier handles & nodes on active unlocked layer
+    let bestHit: { layerId: number; pointIdx: number; part: string; dist: number } | null = null;
+    if (activeLayer && !activeLayer.locked && showGuides && !isUIHidden) {
+      const pts = modeRef.current === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
       pts.forEach((p, pIdx) => {
         const pPos = new THREE.Vector3().fromArray(p.pos);
 
         if (p.type === 'smooth') {
           const pPrev = pts[(pIdx - 1 + pts.length) % pts.length];
           const pNext = pts[(pIdx + 1) % pts.length];
-          const pPrevPos = new THREE.Vector3().fromArray(pPrev.pos);
-          const pNextPos = new THREE.Vector3().fromArray(pNext.pos);
-
-          const h1Vec = (Math.abs(p.h1[0]) > 0.0001 || Math.abs(p.h1[1]) > 0.0001 || Math.abs(p.h1[2]) > 0.0001)
-            ? new THREE.Vector3().fromArray(p.h1)
-            : pPrevPos.clone().sub(pPos).multiplyScalar(1 / 3);
-
-          const h2Vec = (Math.abs(p.h2[0]) > 0.0001 || Math.abs(p.h2[1]) > 0.0001 || Math.abs(p.h2[2]) > 0.0001)
-            ? new THREE.Vector3().fromArray(p.h2)
-            : pNextPos.clone().sub(pPos).multiplyScalar(1 / 3);
-
-          const h1Pos = pPos.clone().add(h1Vec);
-          const h2Pos = pPos.clone().add(h2Vec);
+          const nodes = pointsToNodes([pPrev, p, pNext]);
+          const h1Pos = pPos.clone().add(getEffectiveH1(nodes[1], nodes[0]));
+          const h2Pos = pPos.clone().add(getEffectiveH2(nodes[1], nodes[2]));
 
           const d1 = wp.distanceTo(h1Pos);
-          if (d1 < hitRadiusWorld && (!bestProximityHit || d1 < bestProximityHit.dist)) {
-            bestProximityHit = { layerId: activeLayer.id, pointIdx: pIdx, part: 'ctrl1', dist: d1 };
+          if (d1 < hitRadiusWorld && (!bestHit || d1 < bestHit.dist)) {
+            bestHit = { layerId: activeLayer.id, pointIdx: pIdx, part: 'ctrl1', dist: d1 };
           }
           const d2 = wp.distanceTo(h2Pos);
-          if (d2 < hitRadiusWorld && (!bestProximityHit || d2 < bestProximityHit.dist)) {
-            bestProximityHit = { layerId: activeLayer.id, pointIdx: pIdx, part: 'ctrl2', dist: d2 };
+          if (d2 < hitRadiusWorld && (!bestHit || d2 < bestHit.dist)) {
+            bestHit = { layerId: activeLayer.id, pointIdx: pIdx, part: 'ctrl2', dist: d2 };
           }
         }
 
         const dNode = wp.distanceTo(pPos);
-        if (dNode < hitRadiusWorld && (!bestProximityHit || dNode < bestProximityHit.dist)) {
-          bestProximityHit = { layerId: activeLayer.id, pointIdx: pIdx, part: 'node', dist: dNode };
+        if (dNode < hitRadiusWorld && (!bestHit || dNode < bestHit.dist)) {
+          bestHit = { layerId: activeLayer.id, pointIdx: pIdx, part: 'node', dist: dNode };
         }
       });
     }
 
-    // 2. Check all visible layers' nodes for quick layer selection
-    if (!bestProximityHit) {
-      layers.forEach((ly) => {
-        if (ly.visible === false) return;
-        const pts = mode === 'OUTPUT' ? ly.outPoints : ly.inPoints;
+    // 3. Fallback: select unlocked visible layer nodes
+    if (!bestHit && showGuides && !isUIHidden) {
+      latestLayersRef.current.forEach((ly) => {
+        if (ly.visible === false || ly.locked) return;
+        const pts = modeRef.current === 'OUTPUT' ? ly.outPoints : ly.inPoints;
         pts.forEach((p, pIdx) => {
           const pPos = new THREE.Vector3().fromArray(p.pos);
           const dNode = wp.distanceTo(pPos);
-          if (dNode < hitRadiusWorld && (!bestProximityHit || dNode < bestProximityHit.dist)) {
-            bestProximityHit = { layerId: ly.id, pointIdx: pIdx, part: 'node', dist: dNode };
+          if (dNode < hitRadiusWorld && (!bestHit || dNode < bestHit.dist)) {
+            bestHit = { layerId: ly.id, pointIdx: pIdx, part: 'node', dist: dNode };
           }
         });
       });
     }
 
     const now = Date.now();
-    const isDoubleTap = now - lastTapTimeRef.current < 300;
+    const isDoubleTap = now - lastTapTimeRef.current < 320;
 
-    if (bestProximityHit) {
-      const hit = bestProximityHit as { layerId: number; pointIdx: number; part: string; dist: number };
+    if (bestHit) {
+      const hit = bestHit as { layerId: number; pointIdx: number; part: string; dist: number };
       if (hit.layerId !== activeLayerId) {
         setActiveLayerId(hit.layerId);
       }
@@ -830,9 +1099,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       if (hit.part === 'node') {
         const isNodeDoubleTap =
           isDoubleTap &&
-          lastHitNodeRef.current !== null &&
-          lastHitNodeRef.current.layerId === hit.layerId &&
-          lastHitNodeRef.current.pointIdx === hit.pointIdx;
+          lastHitNodeRef.current?.layerId === hit.layerId &&
+          lastHitNodeRef.current?.pointIdx === hit.pointIdx;
 
         lastTapTimeRef.current = now;
         lastHitNodeRef.current = { layerId: hit.layerId, pointIdx: hit.pointIdx };
@@ -844,365 +1112,541 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
         dragLayerIdRef.current = hit.layerId;
         isDraggingRef.current = true;
-        dragPartRef.current = hit.part;
+        dragPartRef.current = 'node';
+        didMutateDuringDragRef.current = false;
         previousWorldPosRef.current.copy(wp);
 
         const ptIdx = hit.pointIdx;
         if (isMultiSelect) {
           if (!selectedNodesRef.current.includes(ptIdx)) {
-            selectedNodesRef.current.push(ptIdx);
+            selectedNodesRef.current = [...selectedNodesRef.current, ptIdx];
           }
         } else {
           selectedNodesRef.current = [ptIdx];
         }
 
         setSelectedPointIndex(ptIdx);
-        if (containerRef.current) {
-          const rect = containerRef.current.getBoundingClientRect();
-          const proj = wp.clone().project(cameraRef.current);
-          setSelectedPointPos({
-            x: ((proj.x + 1) / 2) * rect.width,
-            y: ((-proj.y + 1) / 2) * rect.height,
-          });
+        const ly = latestLayersRef.current.find((l) => l.id === hit.layerId);
+        const pts = ly ? (modeRef.current === 'OUTPUT' ? ly.outPoints : ly.inPoints) : null;
+        if (pts && pts[ptIdx]) {
+          const screenPos = projectPointToScreen(pts[ptIdx].pos);
+          if (screenPos) setSelectedPointPos(screenPos);
         }
         return;
       }
 
+      // Bezier handle drag
       dragLayerIdRef.current = hit.layerId;
       isDraggingRef.current = true;
       dragPartRef.current = hit.part;
+      didMutateDuringDragRef.current = false;
       previousWorldPosRef.current.copy(wp);
-
-      if (hit.part === 'ctrl1' || hit.part === 'ctrl2') {
-        selectedNodesRef.current = [hit.pointIdx];
-        setSelectedPointIndex(hit.pointIdx);
-      }
+      selectedNodesRef.current = [hit.pointIdx];
+      setSelectedPointIndex(hit.pointIdx);
       return;
     }
 
-    // Fallback to standard Three.js raycasting for layer body / scale / rotate gizmos
-    const raycaster = new THREE.Raycaster();
-    raycaster.setFromCamera(ndc, cameraRef.current);
-
-    const targetGroup = mode === 'OUTPUT' ? outputGroupRef.current : inputGroupRef.current;
-    const hits = raycaster.intersectObjects(targetGroup.children, true);
-
     lastTapTimeRef.current = now;
+    lastHitNodeRef.current = null;
 
-    if (hits.length > 0) {
-      const topHit = hits[0].object;
-      const userData = topHit.userData;
-
-      if (userData.layerId !== undefined) {
-        if (userData.layerId !== activeLayerId) {
-          setActiveLayerId(userData.layerId);
-        }
-
-        dragLayerIdRef.current = userData.layerId;
-        isDraggingRef.current = true;
-        dragPartRef.current = userData.part || userData.type;
-        previousWorldPosRef.current.copy(wp);
-
-        if (userData.part === 'scale' || userData.part === 'rotate') {
-          const pts = mode === 'OUTPUT' ? activeLayer?.outPoints : activeLayer?.inPoints;
-          if (pts) {
-            const center = new THREE.Vector3();
-            pts.forEach((p) => center.add(new THREE.Vector3().fromArray(p.pos)));
-            center.divideScalar(pts.length);
-            centerPointRef.current.copy(center);
-
-            initialPtsRef.current = pts.map((p) => ({
-              pos: new THREE.Vector3().fromArray(p.pos).sub(center),
-              h1: new THREE.Vector3().fromArray(p.h1),
-              h2: new THREE.Vector3().fromArray(p.h2),
-            }));
-
-            if (userData.part === 'scale') {
-              initialScaleDistRef.current = wp.distanceTo(center);
-            } else if (userData.part === 'rotate') {
-              initialRotateAngleRef.current = Math.atan2(wp.y - center.y, wp.x - center.x);
-            }
-          }
-        }
-        return;
-      }
-    }
-
-    // Double-click line insertion
-    if (isDoubleTap && activeLayer) {
-      const currentPts = mode === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
+    // 4. Double-click / double-tap near edge to insert new Bezier point
+    if (isDoubleTap && activeLayer && !activeLayer.locked && showGuides && !isUIHidden) {
+      const currentPts = modeRef.current === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
       let bestDist = Infinity;
       let insertIdx = -1;
-      let newOutPos: THREE.Vector3 | null = null;
+      let newPos: THREE.Vector3 | null = null;
+      const insertThreshold = (isTouch ? 1.6 : 1.0) / zoom;
 
       for (let i = 0; i < currentPts.length; i++) {
         const n0 = currentPts[i];
         const n1 = currentPts[(i + 1) % currentPts.length];
+        const nodes = pointsToNodes([n0, n1]);
+        const p0 = nodes[0].pos;
+        const p1 = p0.clone().add(n0.type === 'smooth' ? nodes[0].h2 : nodes[1].pos.clone().sub(p0).multiplyScalar(1 / 3));
+        const p3 = nodes[1].pos;
+        const p2 = p3.clone().add(n1.type === 'smooth' ? nodes[1].h1 : p0.clone().sub(p3).multiplyScalar(1 / 3));
 
-        const p0 = new THREE.Vector3().fromArray(n0.pos);
-        const p1 = p0.clone().add(new THREE.Vector3().fromArray(n0.h2));
-        const p3 = new THREE.Vector3().fromArray(n1.pos);
-        const p2 = p3.clone().add(new THREE.Vector3().fromArray(n1.h1));
-
-        for (let t = 0; t <= 1; t += 0.05) {
+        for (let t = 0.05; t <= 0.95; t += 0.05) {
           const pt = cubicBezier(p0, p1, p2, p3, t);
           const d = wp.distanceTo(pt);
           if (d < bestDist) {
             bestDist = d;
             insertIdx = i + 1;
-            newOutPos = pt.clone();
+            newPos = pt.clone();
           }
         }
       }
 
-      if (insertIdx !== -1 && bestDist < 1.2) {
-        const newLayerData = layers.map((ly) => {
-          if (ly.id === activeLayer.id) {
-            const outPts = [...ly.outPoints];
-            const inPts = [...ly.inPoints];
+      if (insertIdx !== -1 && bestDist < insertThreshold && newPos) {
+        const newLayerData = latestLayersRef.current.map((ly) => {
+          if (ly.id !== activeLayer.id) return ly;
+          const outPts = [...ly.outPoints];
+          const inPts = [...ly.inPoints];
 
-            const newPoint: PointData = {
-              pos: newOutPos!.toArray(),
-              h1: [-1, 0, 0],
-              h2: [1, 0, 0],
+          const newPoint: PointData = {
+            pos: [newPos!.x, newPos!.y, 0],
+            h1: [0, 0, 0],
+            h2: [0, 0, 0],
+            type: 'linear',
+            isCorner: false,
+          };
+
+          if (modeRef.current === 'OUTPUT') {
+            outPts.splice(insertIdx, 0, newPoint);
+            // Insert matching midpoint in INPUT so indices stay synchronized
+            const inPrev = inPts[(insertIdx - 1 + inPts.length) % inPts.length];
+            const inNext = inPts[insertIdx % inPts.length];
+            inPts.splice(insertIdx, 0, {
+              pos: [
+                (inPrev.pos[0] + inNext.pos[0]) / 2,
+                (inPrev.pos[1] + inNext.pos[1]) / 2,
+                0,
+              ],
+              h1: [0, 0, 0],
+              h2: [0, 0, 0],
               type: 'linear',
               isCorner: false,
-            };
-
-            outPts.splice(insertIdx, 0, newPoint);
-            inPts.splice(insertIdx, 0, { ...newPoint });
-            return { ...ly, outPoints: outPts, inPoints: inPts };
+            });
+          } else {
+            inPts.splice(insertIdx, 0, newPoint);
+            const outPrev = outPts[(insertIdx - 1 + outPts.length) % outPts.length];
+            const outNext = outPts[insertIdx % outPts.length];
+            outPts.splice(insertIdx, 0, {
+              pos: [
+                (outPrev.pos[0] + outNext.pos[0]) / 2,
+                (outPrev.pos[1] + outNext.pos[1]) / 2,
+                0,
+              ],
+              h1: [0, 0, 0],
+              h2: [0, 0, 0],
+              type: 'linear',
+              isCorner: false,
+            });
           }
-          return ly;
+
+          return { ...ly, outPoints: outPts, inPoints: inPts };
         });
 
         updateLayers(newLayerData);
-        onHistoryChange();
-        broadcastSync(true);
+        onHistoryChange(newLayerData, true);
+        broadcastSync(true, newLayerData);
+        onNotify('Added new point (double-tap point to toggle Curve)', 'info');
         return;
       }
     }
 
-    // Click outside -> deselect points
+    // 5. Raycast body for moving entire surface
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(ndc, cameraRef.current);
+    const targetGroup = modeRef.current === 'OUTPUT' ? outputGroupRef.current : inputGroupRef.current;
+    const hits = raycaster.intersectObjects(targetGroup.children, true);
+    const bodyHit = hits.find((h) => h.object.userData?.layerId !== undefined);
+
+    if (bodyHit) {
+      const hitLayerId = bodyHit.object.userData.layerId as number;
+      const hitLayer = latestLayersRef.current.find((l) => l.id === hitLayerId);
+      if (hitLayerId !== activeLayerId) {
+        setActiveLayerId(hitLayerId);
+      }
+      if (hitLayer && !hitLayer.locked) {
+        dragLayerIdRef.current = hitLayerId;
+        isDraggingRef.current = true;
+        dragPartRef.current = 'body';
+        didMutateDuringDragRef.current = false;
+        previousWorldPosRef.current.copy(wp);
+      }
+      return;
+    }
+
+    // Click outside -> deselect point
     selectedNodesRef.current = [];
     setSelectedPointIndex(null);
     setSelectedPointPos(null);
+    snapPreviewRef.current = null;
   };
 
-  const handlePointerMove = (e: React.MouseEvent | React.TouchEvent) => {
+  const moveSinglePointer = (clientX: number, clientY: number) => {
     if (!isDraggingRef.current) return;
-
-    const ndc = getNDCPos(e);
+    const ndc = getNDCFromClient(clientX, clientY);
     const wp = getWorldPos(ndc);
 
     if (dragPartRef.current === 'pan') {
       if (cameraRef.current) {
-        cameraRef.current.position.x -= (ndc.x - panStartRef.current.x) * (20 * (1 / cameraRef.current.zoom));
-        cameraRef.current.position.y -= (ndc.y - panStartRef.current.y) * (20 * (1 / cameraRef.current.zoom));
+        const aspect = containerSize.w / Math.max(1, containerSize.h);
+        const worldW = (20 * aspect) / cameraRef.current.zoom;
+        const worldH = 20 / cameraRef.current.zoom;
+        cameraRef.current.position.x -= ((ndc.x - panStartRef.current.x) * worldW) / 2;
+        cameraRef.current.position.y -= ((ndc.y - panStartRef.current.y) * worldH) / 2;
         panStartRef.current.copy(ndc);
+        refreshSelectedPopupPosition();
       }
       return;
     }
 
+    const activeLayer = latestLayersRef.current.find((l) => l.id === dragLayerIdRef.current);
+    if (!activeLayer || activeLayer.locked) return;
+
     let delta = wp.clone().sub(previousWorldPosRef.current);
-    const activeLayer = layers.find((l) => l.id === dragLayerIdRef.current);
-    if (!activeLayer) return;
+    snapPreviewRef.current = null;
 
     if (dragPartRef.current === 'node') {
-      // Magnetic vertex snapping logic
       const primaryIdx = selectedNodesRef.current[0];
       if (primaryIdx !== undefined) {
-        const targetPts = mode === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
+        const targetPts = modeRef.current === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
         const primaryNode = targetPts[primaryIdx];
         if (primaryNode) {
           const currentPos = new THREE.Vector3().fromArray(primaryNode.pos);
-          const targetPos = currentPos.clone().add(delta);
+          const candidatePos = currentPos.clone().add(delta);
+          const zoom = cameraRef.current?.zoom || 1.0;
 
-          let snapRadius = 0.45 / (cameraRef.current?.zoom || 1.0);
-          let snappedPos: THREE.Vector3 | null = null;
-
-          // Check snapping to points of all visible layers (and other points on same layer)
-          layers.forEach((ly) => {
-            if (ly.visible === false) return;
-            const pts = mode === 'OUTPUT' ? ly.outPoints : ly.inPoints;
-            pts.forEach((otherP, otherIdx) => {
-              if (ly.id === activeLayer.id && selectedNodesRef.current.includes(otherIdx)) return;
-
-              const otherPos = new THREE.Vector3().fromArray(otherP.pos);
-              const dist = targetPos.distanceTo(otherPos);
-              if (dist < snapRadius) {
-                snapRadius = dist;
-                snappedPos = otherPos.clone();
+          // Check merge proximity inside same shape first
+          if (targetPts.length > 3) {
+            const mergeThreshold = 0.52 / zoom;
+            for (let otherIdx = 0; otherIdx < targetPts.length; otherIdx++) {
+              if (selectedNodesRef.current.includes(otherIdx)) continue;
+              const otherPos = new THREE.Vector3().fromArray(targetPts[otherIdx].pos);
+              if (candidatePos.distanceTo(otherPos) < mergeThreshold) {
+                snapPreviewRef.current = { pos: targetPts[otherIdx].pos, mode: 'merge' };
+                break;
               }
-            });
-          });
+            }
+          }
 
-          if (snappedPos) {
-            delta = (snappedPos as THREE.Vector3).sub(currentPos);
+          // Check magnetic snapping to other layers' points
+          if (!snapPreviewRef.current && snapEnabledRef.current) {
+            let bestSnapDist = 0.55 / zoom;
+            let snappedPos: THREE.Vector3 | null = null;
+            latestLayersRef.current.forEach((ly) => {
+              if (ly.visible === false || ly.id === activeLayer.id) return;
+              const pts = modeRef.current === 'OUTPUT' ? ly.outPoints : ly.inPoints;
+              pts.forEach((otherP) => {
+                const otherPos = new THREE.Vector3().fromArray(otherP.pos);
+                const d = candidatePos.distanceTo(otherPos);
+                if (d < bestSnapDist) {
+                  bestSnapDist = d;
+                  snappedPos = otherPos.clone();
+                }
+              });
+            });
+            if (snappedPos) {
+              const target = snappedPos as THREE.Vector3;
+              delta = target.clone().sub(currentPos);
+              snapPreviewRef.current = { pos: [target.x, target.y, 0], mode: 'snap' };
+            }
           }
         }
       }
 
-      const newLayers = layers.map((ly) => {
-        if (ly.id === activeLayer.id) {
-          const targetPts = mode === 'OUTPUT' ? [...ly.outPoints] : [...ly.inPoints];
-          const updated = targetPts.map((p, idx) => {
-            if (selectedNodesRef.current.includes(idx)) {
-              const pPos = new THREE.Vector3().fromArray(p.pos).add(delta);
-              return { ...p, pos: pPos.toArray() };
-            }
-            return p;
-          });
-          return mode === 'OUTPUT' ? { ...ly, outPoints: updated } : { ...ly, inPoints: updated };
-        }
-        return ly;
+      const newLayers = latestLayersRef.current.map((ly) => {
+        if (ly.id !== activeLayer.id) return ly;
+        const targetPts = modeRef.current === 'OUTPUT' ? [...ly.outPoints] : [...ly.inPoints];
+        const updated = targetPts.map((p, idx) => {
+          if (selectedNodesRef.current.includes(idx)) {
+            const pPos = new THREE.Vector3().fromArray(p.pos).add(delta);
+            return { ...p, pos: [pPos.x, pPos.y, 0] as [number, number, number] };
+          }
+          return p;
+        });
+        return modeRef.current === 'OUTPUT' ? { ...ly, outPoints: updated } : { ...ly, inPoints: updated };
       });
 
+      didMutateDuringDragRef.current = true;
       previousWorldPosRef.current.copy(wp);
       updateLayers(newLayers);
-      broadcastSync(false);
+      broadcastSync(false, newLayers);
 
-      // Update popover screen position
-      if (containerRef.current && cameraRef.current && selectedPointIndex !== null) {
-        const pts = mode === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
-        if (pts[selectedPointIndex]) {
-          const pPos = new THREE.Vector3().fromArray(pts[selectedPointIndex].pos).add(delta);
-          const rect = containerRef.current.getBoundingClientRect();
-          const proj = pPos.project(cameraRef.current);
-          setSelectedPointPos({
-            x: ((proj.x + 1) / 2) * rect.width,
-            y: ((-proj.y + 1) / 2) * rect.height,
-          });
+      if (selectedPointIndex !== null) {
+        const updatedLy = newLayers.find((l) => l.id === activeLayer.id);
+        const pts = updatedLy ? (modeRef.current === 'OUTPUT' ? updatedLy.outPoints : updatedLy.inPoints) : null;
+        if (pts && pts[selectedPointIndex]) {
+          const sp = projectPointToScreen(pts[selectedPointIndex].pos);
+          if (sp) setSelectedPointPos(sp);
         }
       }
     } else if (dragPartRef.current === 'scale') {
       const currentDist = wp.distanceTo(centerPointRef.current);
-      let scaleFactor = currentDist / initialScaleDistRef.current;
-      scaleFactor = Math.max(0.1, scaleFactor);
+      const scaleFactor = Math.max(0.1, currentDist / initialScaleDistRef.current);
 
-      const newLayers = layers.map((ly) => {
-        if (ly.id === activeLayer.id) {
-          const targetPts = mode === 'OUTPUT' ? [...ly.outPoints] : [...ly.inPoints];
-          const updated = targetPts.map((p, i) => {
-            const init = initialPtsRef.current[i];
-            const newPos = centerPointRef.current.clone().add(init.pos.clone().multiplyScalar(scaleFactor));
-            const newH1 = init.h1.clone().multiplyScalar(scaleFactor);
-            const newH2 = init.h2.clone().multiplyScalar(scaleFactor);
-            return {
-              ...p,
-              pos: newPos.toArray(),
-              h1: newH1.toArray(),
-              h2: newH2.toArray(),
-            };
-          });
-          return mode === 'OUTPUT' ? { ...ly, outPoints: updated } : { ...ly, inPoints: updated };
-        }
-        return ly;
+      const newLayers = latestLayersRef.current.map((ly) => {
+        if (ly.id !== activeLayer.id) return ly;
+        const targetPts = modeRef.current === 'OUTPUT' ? [...ly.outPoints] : [...ly.inPoints];
+        const updated = targetPts.map((p, i) => {
+          const init = initialPtsRef.current[i];
+          if (!init) return p;
+          const newPos = centerPointRef.current.clone().add(init.pos.clone().multiplyScalar(scaleFactor));
+          const newH1 = init.h1.clone().multiplyScalar(scaleFactor);
+          const newH2 = init.h2.clone().multiplyScalar(scaleFactor);
+          return {
+            ...p,
+            pos: [newPos.x, newPos.y, 0] as [number, number, number],
+            h1: [newH1.x, newH1.y, 0] as [number, number, number],
+            h2: [newH2.x, newH2.y, 0] as [number, number, number],
+          };
+        });
+        return modeRef.current === 'OUTPUT' ? { ...ly, outPoints: updated } : { ...ly, inPoints: updated };
       });
 
+      didMutateDuringDragRef.current = true;
       updateLayers(newLayers);
-      broadcastSync(false);
-      return;
+      broadcastSync(false, newLayers);
     } else if (dragPartRef.current === 'rotate') {
       const currentAngle = Math.atan2(wp.y - centerPointRef.current.y, wp.x - centerPointRef.current.x);
       const angleDelta = currentAngle - initialRotateAngleRef.current;
+      const zAxis = new THREE.Vector3(0, 0, 1);
 
-      const newLayers = layers.map((ly) => {
-        if (ly.id === activeLayer.id) {
-          const targetPts = mode === 'OUTPUT' ? [...ly.outPoints] : [...ly.inPoints];
-          const updated = targetPts.map((p, i) => {
-            const init = initialPtsRef.current[i];
-            const rotatedPos = init.pos.clone().applyAxisAngle(new THREE.Vector3(0, 0, 1), angleDelta);
-            const newPos = centerPointRef.current.clone().add(rotatedPos);
-            const newH1 = init.h1.clone().applyAxisAngle(new THREE.Vector3(0, 0, 1), angleDelta);
-            const newH2 = init.h2.clone().applyAxisAngle(new THREE.Vector3(0, 0, 1), angleDelta);
-            return {
-              ...p,
-              pos: newPos.toArray(),
-              h1: newH1.toArray(),
-              h2: newH2.toArray(),
-            };
-          });
-          return mode === 'OUTPUT' ? { ...ly, outPoints: updated } : { ...ly, inPoints: updated };
-        }
-        return ly;
+      const newLayers = latestLayersRef.current.map((ly) => {
+        if (ly.id !== activeLayer.id) return ly;
+        const targetPts = modeRef.current === 'OUTPUT' ? [...ly.outPoints] : [...ly.inPoints];
+        const updated = targetPts.map((p, i) => {
+          const init = initialPtsRef.current[i];
+          if (!init) return p;
+          const rotPos = init.pos.clone().applyAxisAngle(zAxis, angleDelta);
+          const newPos = centerPointRef.current.clone().add(rotPos);
+          const newH1 = init.h1.clone().applyAxisAngle(zAxis, angleDelta);
+          const newH2 = init.h2.clone().applyAxisAngle(zAxis, angleDelta);
+          return {
+            ...p,
+            pos: [newPos.x, newPos.y, 0] as [number, number, number],
+            h1: [newH1.x, newH1.y, 0] as [number, number, number],
+            h2: [newH2.x, newH2.y, 0] as [number, number, number],
+          };
+        });
+        return modeRef.current === 'OUTPUT' ? { ...ly, outPoints: updated } : { ...ly, inPoints: updated };
       });
 
+      didMutateDuringDragRef.current = true;
       updateLayers(newLayers);
-      broadcastSync(false);
-      return;
+      broadcastSync(false, newLayers);
     } else if (dragPartRef.current === 'body') {
-      const newLayers = layers.map((ly) => {
-        if (ly.id === activeLayer.id) {
-          const targetPts = mode === 'OUTPUT' ? [...ly.outPoints] : [...ly.inPoints];
-          const updated = targetPts.map((p) => {
-            const pPos = new THREE.Vector3().fromArray(p.pos).add(delta);
-            return { ...p, pos: pPos.toArray() };
-          });
-          return mode === 'OUTPUT' ? { ...ly, outPoints: updated } : { ...ly, inPoints: updated };
-        }
-        return ly;
+      const newLayers = latestLayersRef.current.map((ly) => {
+        if (ly.id !== activeLayer.id) return ly;
+        const targetPts = modeRef.current === 'OUTPUT' ? [...ly.outPoints] : [...ly.inPoints];
+        const updated = targetPts.map((p) => {
+          const pPos = new THREE.Vector3().fromArray(p.pos).add(delta);
+          return { ...p, pos: [pPos.x, pPos.y, 0] as [number, number, number] };
+        });
+        return modeRef.current === 'OUTPUT' ? { ...ly, outPoints: updated } : { ...ly, inPoints: updated };
       });
 
+      didMutateDuringDragRef.current = true;
       previousWorldPosRef.current.copy(wp);
       updateLayers(newLayers);
-      broadcastSync(false);
+      broadcastSync(false, newLayers);
     } else if (dragPartRef.current === 'ctrl1' || dragPartRef.current === 'ctrl2') {
       const pIdx = selectedNodesRef.current[0];
       const isCtrl1 = dragPartRef.current === 'ctrl1';
 
-      const newLayers = layers.map((ly) => {
-        if (ly.id === activeLayer.id) {
-          const targetPts = mode === 'OUTPUT' ? [...ly.outPoints] : [...ly.inPoints];
-          const updated = targetPts.map((p, idx) => {
-            if (idx === pIdx) {
-              const pPos = new THREE.Vector3().fromArray(p.pos);
-              const handleOffset = wp.clone().sub(pPos);
-              let h1 = new THREE.Vector3().fromArray(p.h1);
-              let h2 = new THREE.Vector3().fromArray(p.h2);
-
-              if (isCtrl1) {
-                h1 = handleOffset;
-                if (p.type === 'smooth') h2 = h1.clone().multiplyScalar(-1);
-              } else {
-                h2 = handleOffset;
-                if (p.type === 'smooth') h1 = h2.clone().multiplyScalar(-1);
-              }
-
-              return { ...p, h1: h1.toArray(), h2: h2.toArray() };
-            }
-            return p;
-          });
-          return mode === 'OUTPUT' ? { ...ly, outPoints: updated } : { ...ly, inPoints: updated };
-        }
-        return ly;
+      const newLayers = latestLayersRef.current.map((ly) => {
+        if (ly.id !== activeLayer.id) return ly;
+        const targetPts = modeRef.current === 'OUTPUT' ? [...ly.outPoints] : [...ly.inPoints];
+        const updated = targetPts.map((p, idx) => {
+          if (idx !== pIdx) return p;
+          const pPos = new THREE.Vector3().fromArray(p.pos);
+          const offset = wp.clone().sub(pPos);
+          const h1 = isCtrl1 ? offset : offset.clone().multiplyScalar(-1);
+          const h2 = isCtrl1 ? offset.clone().multiplyScalar(-1) : offset;
+          return {
+            ...p,
+            h1: [h1.x, h1.y, 0] as [number, number, number],
+            h2: [h2.x, h2.y, 0] as [number, number, number],
+          };
+        });
+        return modeRef.current === 'OUTPUT' ? { ...ly, outPoints: updated } : { ...ly, inPoints: updated };
       });
 
+      didMutateDuringDragRef.current = true;
       updateLayers(newLayers);
-      broadcastSync(false);
+      broadcastSync(false, newLayers);
     }
   };
 
-  // Wheel Zoom
-  const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
+  const endSinglePointer = () => {
+    if (!isDraggingRef.current) return;
+
+    let finalLayers = latestLayersRef.current;
+    let shouldPushHistory = didMutateDuringDragRef.current;
+
+    if (dragPartRef.current === 'node' && selectedNodesRef.current.length > 0) {
+      const primaryIdx = selectedNodesRef.current[0];
+      const activeLayer = latestLayersRef.current.find((l) => l.id === dragLayerIdRef.current);
+      if (activeLayer && !activeLayer.locked) {
+        const targetPts = modeRef.current === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
+        const primaryNode = targetPts[primaryIdx];
+        if (primaryNode && targetPts.length > 3) {
+          const pPos = new THREE.Vector3().fromArray(primaryNode.pos);
+          const threshold = 0.52 / (cameraRef.current?.zoom || 1.0);
+          let closeIdx: number | null = null;
+          targetPts.forEach((otherP, otherIdx) => {
+            if (otherIdx === primaryIdx) return;
+            if (pPos.distanceTo(new THREE.Vector3().fromArray(otherP.pos)) < threshold) {
+              closeIdx = otherIdx;
+            }
+          });
+
+          if (closeIdx !== null) {
+            finalLayers = latestLayersRef.current.map((ly) => {
+              if (ly.id !== activeLayer.id) return ly;
+              const outPts = [...ly.outPoints];
+              const inPts = [...ly.inPoints];
+              outPts.splice(primaryIdx, 1);
+              inPts.splice(primaryIdx, 1);
+              return { ...ly, outPoints: outPts, inPoints: inPts };
+            });
+            setSelectedPointIndex(null);
+            setSelectedPointPos(null);
+            selectedNodesRef.current = [];
+            updateLayers(finalLayers);
+            shouldPushHistory = true;
+            onNotify('Point merged and deleted', 'info');
+          }
+        }
+      }
+    }
+
+    snapPreviewRef.current = null;
+    isDraggingRef.current = false;
+    dragPartRef.current = null;
+    didMutateDuringDragRef.current = false;
+
+    if (shouldPushHistory) {
+      onHistoryChange(finalLayers, true);
+      broadcastSync(true, finalLayers);
+    }
+  };
+
+  // Mouse handlers
+  const handleMouseDown = (e: React.MouseEvent) => {
+    if (e.button === 1) {
+      // Middle mouse button pans
+      isDraggingRef.current = true;
+      dragPartRef.current = 'pan';
+      panStartRef.current.copy(getNDCFromClient(e.clientX, e.clientY));
+      return;
+    }
+    if (e.button !== 0) return;
+    startSinglePointer(e.clientX, e.clientY, false);
+  };
+
+  const handleMouseMove = (e: React.MouseEvent) => {
+    moveSinglePointer(e.clientX, e.clientY);
+  };
+
+  const handleMouseUp = () => {
+    endSinglePointer();
+  };
+
+  // Touch handlers (1-finger edit, 2-finger pinch zoom & pan, 2/3-finger tap Undo/Redo)
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length === 1) {
+      touchGestureRef.current = {
+        active: false,
+        maxFingers: 1,
+        startTime: Date.now(),
+        moved: false,
+        prevDist: 0,
+        prevMidX: e.touches[0].clientX,
+        prevMidY: e.touches[0].clientY,
+      };
+      startSinglePointer(e.touches[0].clientX, e.touches[0].clientY, true);
+    } else if (e.touches.length >= 2) {
+      // Cancel active single drag cleanly when switching to multi-touch gesture
+      isDraggingRef.current = false;
+      dragPartRef.current = null;
+      snapPreviewRef.current = null;
+
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const midX = (t0.clientX + t1.clientX) / 2;
+      const midY = (t0.clientY + t1.clientY) / 2;
+
+      touchGestureRef.current = {
+        active: true,
+        maxFingers: Math.max(touchGestureRef.current.maxFingers, e.touches.length),
+        startTime: touchGestureRef.current.active ? touchGestureRef.current.startTime : Date.now(),
+        moved: false,
+        prevDist: dist,
+        prevMidX: midX,
+        prevMidY: midY,
+      };
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (e.touches.length === 1 && !touchGestureRef.current.active) {
+      touchGestureRef.current.moved = true;
+      moveSinglePointer(e.touches[0].clientX, e.touches[0].clientY);
+    } else if (e.touches.length >= 2 && cameraRef.current && containerRef.current) {
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      const midX = (t0.clientX + t1.clientX) / 2;
+      const midY = (t0.clientY + t1.clientY) / 2;
+
+      const distDelta = Math.abs(dist - touchGestureRef.current.prevDist);
+      const panDist = Math.hypot(midX - touchGestureRef.current.prevMidX, midY - touchGestureRef.current.prevMidY);
+
+      if (distDelta > 4 || panDist > 4) {
+        touchGestureRef.current.moved = true;
+      }
+
+      if (touchGestureRef.current.prevDist > 10 && dist > 10) {
+        const scale = dist / touchGestureRef.current.prevDist;
+        const newZoom = Math.max(0.25, Math.min(12.0, cameraRef.current.zoom * scale));
+        cameraRef.current.zoom = newZoom;
+        cameraRef.current.updateProjectionMatrix();
+        setZoomPercent(Math.round(newZoom * 100));
+      }
+
+      const rect = containerRef.current.getBoundingClientRect();
+      const aspect = rect.width / Math.max(1, rect.height);
+      const worldW = (20 * aspect) / cameraRef.current.zoom;
+      const worldH = 20 / cameraRef.current.zoom;
+      cameraRef.current.position.x -= ((midX - touchGestureRef.current.prevMidX) / rect.width) * worldW;
+      cameraRef.current.position.y += ((midY - touchGestureRef.current.prevMidY) / rect.height) * worldH;
+
+      touchGestureRef.current.prevDist = dist;
+      touchGestureRef.current.prevMidX = midX;
+      touchGestureRef.current.prevMidY = midY;
+      refreshSelectedPopupPosition();
+    }
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    if (touchGestureRef.current.active && e.touches.length === 0) {
+      const elapsed = Date.now() - touchGestureRef.current.startTime;
+      if (!touchGestureRef.current.moved && elapsed < 320) {
+        if (touchGestureRef.current.maxFingers === 2) {
+          onUndo();
+          onNotify('Undo', 'info');
+        } else if (touchGestureRef.current.maxFingers >= 3) {
+          onRedo();
+          onNotify('Redo', 'info');
+        }
+      }
+      touchGestureRef.current.active = false;
+      touchGestureRef.current.maxFingers = 0;
+      return;
+    }
+
+    if (e.touches.length === 0) {
+      endSinglePointer();
+    }
+  };
+
+  // Zoom controls
+  const applyZoom = (factor: number) => {
     if (!cameraRef.current) return;
-    const zoomFactor = e.deltaY < 0 ? 1.15 : 0.87;
-    const newZoom = Math.max(0.2, Math.min(15.0, cameraRef.current.zoom * zoomFactor));
+    const newZoom = Math.max(0.25, Math.min(12.0, cameraRef.current.zoom * factor));
     cameraRef.current.zoom = newZoom;
     cameraRef.current.updateProjectionMatrix();
+    setZoomPercent(Math.round(newZoom * 100));
+    refreshSelectedPopupPosition();
   };
 
-  const handleZoomIn = () => {
-    if (!cameraRef.current) return;
-    cameraRef.current.zoom = Math.min(15.0, cameraRef.current.zoom * 1.25);
-    cameraRef.current.updateProjectionMatrix();
-  };
-
-  const handleZoomOut = () => {
-    if (!cameraRef.current) return;
-    cameraRef.current.zoom = Math.max(0.2, cameraRef.current.zoom * 0.8);
-    cameraRef.current.updateProjectionMatrix();
+  const handleWheel = (e: React.WheelEvent) => {
+    const zoomFactor = e.deltaY < 0 ? 1.12 : 0.89;
+    applyZoom(zoomFactor);
   };
 
   const handleResetZoom = () => {
@@ -1210,214 +1654,130 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     cameraRef.current.zoom = 1.0;
     cameraRef.current.position.set(0, 0, 100);
     cameraRef.current.updateProjectionMatrix();
+    setZoomPercent(100);
+    refreshSelectedPopupPosition();
   };
 
-  const handlePointerUp = () => {
-    if (isDraggingRef.current) {
-      if (dragPartRef.current === 'node' && selectedNodesRef.current.length > 0) {
-        const primaryIdx = selectedNodesRef.current[0];
-        const activeLayer = layers.find((l) => l.id === dragLayerIdRef.current);
-        if (activeLayer) {
-          const targetPts = mode === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
-          const primaryNode = targetPts[primaryIdx];
-          if (primaryNode && targetPts.length > 3) {
-            const pPos = new THREE.Vector3().fromArray(primaryNode.pos);
-            let closeIdx: number | null = null;
-            const threshold = 0.5 / (cameraRef.current?.zoom || 1.0);
-
-            targetPts.forEach((otherP, otherIdx) => {
-              if (otherIdx === primaryIdx) return;
-              const otherPos = new THREE.Vector3().fromArray(otherP.pos);
-              if (pPos.distanceTo(otherPos) < threshold) {
-                closeIdx = otherIdx;
-              }
-            });
-
-            if (closeIdx !== null) {
-              // Point dragged near another point in the same shape -> auto-delete / merge point!
-              const newLayers = layers.map((ly) => {
-                if (ly.id === activeLayer.id) {
-                  const outPts = [...ly.outPoints];
-                  const inPts = [...ly.inPoints];
-                  outPts.splice(primaryIdx, 1);
-                  inPts.splice(primaryIdx, 1);
-                  return { ...ly, outPoints: outPts, inPoints: inPts };
-                }
-                return ly;
-              });
-              setSelectedPointIndex(null);
-              setSelectedPointPos(null);
-              selectedNodesRef.current = [];
-              updateLayers(newLayers);
-              onHistoryChange();
-              broadcastSync(true);
-            }
-          }
-        }
-      }
-
-      isDraggingRef.current = false;
-      dragPartRef.current = null;
-      onHistoryChange();
-      broadcastSync(true);
-    }
-  };
-
-  // Node Editing
   const activeLayer = layers.find((l) => l.id === activeLayerId);
+  const activePts = activeLayer ? (mode === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints) : null;
   const activeNode =
-    activeLayer && selectedPointIndex !== null
-      ? mode === 'OUTPUT'
-        ? activeLayer.outPoints[selectedPointIndex]
-        : activeLayer.inPoints[selectedPointIndex]
-      : null;
+    activePts && selectedPointIndex !== null ? activePts[selectedPointIndex] || null : null;
 
-  const toggleNodeTypeAtIndex = (targetLayerId: number, pointIndex: number) => {
-    const targetLayer = layers.find((l) => l.id === targetLayerId);
-    if (!targetLayer) return;
-
-    const newLayers = layers.map((ly) => {
-      if (ly.id === targetLayerId) {
-        const outPts = [...ly.outPoints];
-        const inPts = [...ly.inPoints];
-
-        const targetPts = mode === 'OUTPUT' ? outPts : inPts;
-        const curType = targetPts[pointIndex].type;
-        const newType = curType === 'linear' ? 'smooth' : 'linear';
-
-        const pts = targetPts;
-        const pIdx = pointIndex;
-        const p = pts[pIdx];
-        const pPos = new THREE.Vector3().fromArray(p.pos);
-        const pPrev = pts[(pIdx - 1 + pts.length) % pts.length];
-        const pNext = pts[(pIdx + 1) % pts.length];
-        const pPrevPos = new THREE.Vector3().fromArray(pPrev.pos);
-        const pNextPos = new THREE.Vector3().fromArray(pNext.pos);
-
-        const defaultH1 = pPrevPos.clone().sub(pPos).multiplyScalar(1 / 3).toArray() as [number, number, number];
-        const defaultH2 = pNextPos.clone().sub(pPos).multiplyScalar(1 / 3).toArray() as [number, number, number];
-
-        targetPts[pointIndex] = {
-          ...targetPts[pointIndex],
-          type: newType,
-          h1: newType === 'smooth' ? defaultH1 : [0, 0, 0],
-          h2: newType === 'smooth' ? defaultH2 : [0, 0, 0],
-        };
-
-        return { ...ly, outPoints: outPts, inPoints: inPts };
-      }
-      return ly;
-    });
-
-    updateLayers(newLayers);
-    onHistoryChange();
-    broadcastSync(true);
-  };
-
-  const handleDeleteNode = () => {
-    if (!activeLayer || selectedPointIndex === null) return;
-    const targetPts = mode === 'OUTPUT' ? activeLayer.outPoints : activeLayer.inPoints;
-    if (targetPts.length <= 3) {
-      alert('Shape must have at least 3 points.');
-      return;
-    }
-
-    const newLayers = layers.map((ly) => {
-      if (ly.id === activeLayer.id) {
-        const outPts = [...ly.outPoints];
-        const inPts = [...ly.inPoints];
-        outPts.splice(selectedPointIndex, 1);
-        inPts.splice(selectedPointIndex, 1);
-        return { ...ly, outPoints: outPts, inPoints: inPts };
-      }
-      return ly;
-    });
-
-    setSelectedPointIndex(null);
-    setSelectedPointPos(null);
-    selectedNodesRef.current = [];
-    updateLayers(newLayers);
-    onHistoryChange();
-    broadcastSync(true);
-  };
-
-  const handleResetHandles = () => {
-    if (!activeLayer || selectedPointIndex === null) return;
-
-    const newLayers = layers.map((ly) => {
-      if (ly.id === activeLayer.id) {
-        const outPts = [...ly.outPoints];
-        const inPts = [...ly.inPoints];
-        const targetPts = mode === 'OUTPUT' ? outPts : inPts;
-
-        targetPts[selectedPointIndex] = {
-          ...targetPts[selectedPointIndex],
-          h1: [0, 0, 0],
-          h2: [0, 0, 0],
-        };
-
-        return { ...ly, outPoints: outPts, inPoints: inPts };
-      }
-      return ly;
-    });
-
-    updateLayers(newLayers);
-    onHistoryChange();
-    broadcastSync(true);
+  const formatTimer = (sec: number) => {
+    const m = Math.floor(sec / 60).toString().padStart(2, '0');
+    const s = (sec % 60).toString().padStart(2, '0');
+    return `${m}:${s}`;
   };
 
   return (
     <div
       ref={containerRef}
-      onMouseDown={handlePointerDown}
-      onMouseMove={handlePointerMove}
-      onMouseUp={handlePointerUp}
-      onTouchStart={handlePointerDown}
-      onTouchMove={handlePointerMove}
-      onTouchEnd={handlePointerUp}
+      onMouseDown={handleMouseDown}
+      onMouseMove={handleMouseMove}
+      onMouseUp={handleMouseUp}
+      onMouseLeave={handleMouseUp}
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
       onWheel={handleWheel}
-      className="w-full h-full bg-[#0A0A0A] relative overflow-hidden select-none cursor-crosshair"
+      style={{ touchAction: 'none' }}
+      className={`w-full h-full bg-[#060709] relative overflow-hidden select-none ${
+        isPanMode ? 'cursor-grab active:cursor-grabbing' : 'cursor-crosshair'
+      }`}
     >
-      {/* Floating Zoom & Helper Toolbar */}
-      {!isUIHidden && (
-        <div className="absolute bottom-4 right-4 z-50 flex items-center gap-1.5 bg-[#141414]/90 backdrop-blur-md border border-[#333] p-1.5 rounded-lg shadow-xl text-xs font-mono text-white">
-          <button
-            onClick={handleZoomIn}
-            className="p-1.5 bg-[#1A1A1A] hover:bg-[#00F0FF]/20 text-[#00F0FF] rounded border border-[#333] hover:border-[#00F0FF] font-bold cursor-pointer transition"
-            title="Zoom In (or use Mouse Wheel)"
-          >
-            +
-          </button>
-          <button
-            onClick={handleZoomOut}
-            className="p-1.5 bg-[#1A1A1A] hover:bg-[#00F0FF]/20 text-[#00F0FF] rounded border border-[#333] hover:border-[#00F0FF] font-bold cursor-pointer transition"
-            title="Zoom Out (or use Mouse Wheel)"
-          >
-            -
-          </button>
-          <button
-            onClick={handleResetZoom}
-            className="px-2 py-1.5 bg-[#1A1A1A] hover:bg-[#262626] text-[#888] hover:text-white rounded border border-[#333] text-[10px] font-medium cursor-pointer transition"
-            title="Reset Zoom & Pan Camera"
-          >
-            100%
-          </button>
-          <div className="h-4 w-[1px] bg-[#333] mx-1"></div>
-          <span className="text-[10px] text-[#666] hidden sm:inline">
-            ARROWS: NUDGE | SHIFT: FAST | ALT: FINE
-          </span>
+      {/* Isolated WebGL canvas host */}
+      <div ref={canvasHostRef} className="w-full h-full" />
+
+      {/* WebGL context lost fallback */}
+      {contextLost && (
+        <div className="fixed inset-0 z-[1100] bg-[#060709]/95 flex items-center justify-center p-6 text-center">
+          <div className="max-w-sm rounded-xl bg-[#111318] border border-[#262A35] p-6 space-y-3">
+            <h2 className="text-sm font-semibold text-[#F1F5F9]">Graphics context interrupted</h2>
+            <p className="text-xs text-[#94A3B8]">
+              The WebGL renderer is waiting to restore. Your layers and media are safely auto-saved.
+            </p>
+          </div>
         </div>
       )}
 
-      {/* Floating Node Editor Popover */}
-      {selectedPointPos && activeNode && showGuides && !isUIHidden && (
+      {/* Recording elapsed indicator (static, no pulsing dot) */}
+      {isRecordingState && !isUIHidden && (
+        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 px-3.5 py-2 rounded-lg bg-[#1D1014] border border-[#F43F5E]/70 text-[#FFE4E6] text-xs font-mono tabular-nums flex items-center gap-2 pointer-events-none">
+          <span className="w-2.5 h-2.5 rounded-sm bg-[#F43F5E] shrink-0" />
+          <span>REC {formatTimer(recordSeconds)} · Guides Hidden</span>
+        </div>
+      )}
+
+      {/* Bottom-right compact zoom & snap bar */}
+      {!isUIHidden && (
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          className="fixed bottom-3 right-3 z-30 flex items-center gap-1 bg-[#111318] border border-[#262A35] p-1 rounded-lg shadow-xl text-xs"
+        >
+          <button
+            onClick={onToggleSnap}
+            className={`min-h-[38px] px-2.5 rounded-md flex items-center gap-1.5 font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              snapEnabled
+                ? 'bg-[#06B6D4]/20 text-[#06B6D4]'
+                : 'text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22]'
+            }`}
+            title="Toggle magnetic vertex snap"
+          >
+            <Magnet className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">Snap</span>
+          </button>
+
+          <div className="w-px h-5 bg-[#262A35] mx-0.5" />
+
+          <button
+            onClick={() => applyZoom(0.8)}
+            className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-md text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22] transition-colors cursor-pointer"
+            aria-label="Zoom out"
+            title="Zoom out"
+          >
+            <Minus className="w-4 h-4" />
+          </button>
+
+          <button
+            onClick={handleResetZoom}
+            className="min-h-[38px] px-2 rounded-md font-mono text-xs tabular-nums text-[#F1F5F9] hover:bg-[#181B22] transition-colors cursor-pointer whitespace-nowrap"
+            title="Reset zoom and pan"
+          >
+            {zoomPercent}%
+          </button>
+
+          <button
+            onClick={() => applyZoom(1.25)}
+            className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-md text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22] transition-colors cursor-pointer"
+            aria-label="Zoom in"
+            title="Zoom in"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+
+          <button
+            onClick={handleResetZoom}
+            className="hidden sm:flex min-h-[38px] min-w-[38px] items-center justify-center rounded-md text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#181B22] transition-colors cursor-pointer"
+            aria-label="Fit canvas"
+            title="Reset view"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Point Delete Popup (all points, clamped inside screen) */}
+      {selectedPointPos && activeNode && activePts && selectedPointIndex !== null && showGuides && !isUIHidden && !isRecordingState && (
         <FloatingNodeMenu
           visible={true}
           x={selectedPointPos.x}
           y={selectedPointPos.y}
+          containerWidth={containerSize.w}
+          containerHeight={containerSize.h}
+          pointIndex={selectedPointIndex}
           nodeType={activeNode.type}
-          isCorner={activeNode.isCorner}
-          nodePos={activeNode.pos}
+          canDelete={activePts.length > 3}
           onDelete={handleDeleteNode}
         />
       )}
