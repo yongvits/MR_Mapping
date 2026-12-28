@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import * as THREE from 'three';
 import { Magnet, Minus, Plus, RotateCcw } from 'lucide-react';
-import { AppMode, LayerData, MediaItem, PointData } from '../types';
+import { AppMode, LayerData, MediaItem, OutputResolution, PointData } from '../types';
 import {
   buildCoonsGeometry,
   cubicBezier,
@@ -24,10 +24,12 @@ import {
   disposeObject3DGroup,
   ensureMediaTexture,
 } from '../lib/mediaUtils';
+import { createOutputCamera, outputBounds, fitOutputRect, rebuildCleanOutput } from '../lib/outputFrame';
 import { FloatingNodeMenu } from './FloatingNodeMenu';
 
 interface ViewportCanvasProps {
   mode: AppMode;
+  outputResolution: OutputResolution;
   showGuides: boolean;
   isPanMode: boolean;
   isMultiSelect: boolean;
@@ -62,6 +64,7 @@ interface TouchGestureState {
 
 export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   mode,
+  outputResolution,
   showGuides,
   isPanMode,
   isMultiSelect,
@@ -89,6 +92,15 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const sceneRef = useRef<THREE.Scene | null>(null);
   const cameraRef = useRef<THREE.OrthographicCamera | null>(null);
   const maxAnisoRef = useRef<number>(4);
+  const cleanSceneRef = useRef(new THREE.Scene());
+  const cleanGroupRef = useRef(new THREE.Group());
+  const recordingRendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const recordingCameraRef = useRef<THREE.OrthographicCamera | null>(null);
+  const outputResolutionRef = useRef(outputResolution);
+  const cleanPreviewRef = useRef(false);
+  outputResolutionRef.current = outputResolution;
+  cleanPreviewRef.current = isUIHidden && mode === 'OUTPUT';
+
 
   // Groups
   const outputGroupRef = useRef<THREE.Group>(new THREE.Group());
@@ -208,11 +220,15 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     scene.background = new THREE.Color(0x060709);
     sceneRef.current = scene;
 
+    cleanSceneRef.current.background = new THREE.Color(0x000000);
+    cleanSceneRef.current.add(cleanGroupRef.current);
     scene.add(outputGroupRef.current);
     scene.add(inputGroupRef.current);
     scene.add(guideGroupRef.current);
 
-    const camera = new THREE.OrthographicCamera(-10 * aspect, 10 * aspect, 10, -10, 0.1, 1000);
+    const frame = outputBounds(outputResolutionRef.current);
+    const initialHalf = modeRef.current === 'OUTPUT' ? Math.max(frame.halfHeight,frame.halfWidth/aspect)*1.06 : 10;
+    const camera = new THREE.OrthographicCamera(-initialHalf * aspect, initialHalf * aspect, initialHalf, -initialHalf, 0.1, 1000);
     camera.position.z = 100;
     cameraRef.current = camera;
 
@@ -311,10 +327,12 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       const h = Math.max(1, canvasHostRef.current.clientHeight);
       const asp = w / h;
       setContainerSize({ w, h });
-      cameraRef.current.left = -10 * asp;
-      cameraRef.current.right = 10 * asp;
-      cameraRef.current.top = 10;
-      cameraRef.current.bottom = -10;
+      const b = outputBounds(outputResolutionRef.current);
+      const half = modeRef.current === 'OUTPUT' ? Math.max(b.halfHeight,b.halfWidth/asp)*1.06 : 10;
+      cameraRef.current.left = -half * asp;
+      cameraRef.current.right = half * asp;
+      cameraRef.current.top = half;
+      cameraRef.current.bottom = -half;
       cameraRef.current.updateProjectionMatrix();
       rendererRef.current.setSize(w, h);
     };
@@ -358,7 +376,22 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       });
 
       if (rendererRef.current && sceneRef.current && cameraRef.current) {
-        rendererRef.current.render(sceneRef.current, cameraRef.current);
+        const r = rendererRef.current;
+        if (cleanPreviewRef.current) {
+          const size = r.getSize(new THREE.Vector2());
+          const rect = fitOutputRect(size.x,size.y,outputResolutionRef.current);
+          r.setClearColor(0x000000,1);
+          r.clear();
+          r.setViewport(rect.x,rect.y,rect.width,rect.height);
+          r.setScissor(rect.x,rect.y,rect.width,rect.height);
+          r.setScissorTest(true);
+          r.render(cleanSceneRef.current,createOutputCamera(outputResolutionRef.current));
+          r.setScissorTest(false);
+          r.setViewport(0,0,size.x,size.y);
+        } else r.render(sceneRef.current,cameraRef.current);
+        if (recordingRendererRef.current && recordingCameraRef.current) {
+          recordingRendererRef.current.render(cleanSceneRef.current,recordingCameraRef.current);
+        }
       }
 
       if (isSoftwareGl) {
@@ -402,6 +435,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       disposeObject3DGroup(inputGroupRef.current, false);
       disposeObject3DGroup(guideGroupRef.current);
       genBundleRef.current?.dispose();
+      disposeObject3DGroup(cleanGroupRef.current);
+      recordingRendererRef.current?.dispose();
       sTex.dispose();
       rTex.dispose();
       renderer.dispose();
@@ -421,7 +456,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const resolveLayerTexture = useCallback(
     (layer: LayerData | undefined): { texture: THREE.Texture | null; aspect: number } => {
       if (isCheckerActive) {
-        return { texture: genBundleRef.current?.checker || null, aspect: 1.0 };
+        const m=layer?.mediaId ? mediaPool[layer.mediaId] : undefined;
+        return { texture: genBundleRef.current?.checker || null, aspect: m?.aspect || 1.0 };
       }
       if (layer && layer.mediaId && mediaPool[layer.mediaId]) {
         const m = mediaPool[layer.mediaId];
@@ -438,6 +474,20 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     },
     [isCheckerActive, mediaPool]
   );
+
+  useEffect(() => {
+    const camera=cameraRef.current, host=canvasHostRef.current;
+    if (!camera||!host) return;
+    const asp=Math.max(1,host.clientWidth)/Math.max(1,host.clientHeight);
+    const b=outputBounds(outputResolution);
+    const half=mode==='OUTPUT'? Math.max(b.halfHeight,b.halfWidth/asp)*1.06 : 10;
+    camera.left=-half*asp;camera.right=half*asp;camera.top=half;camera.bottom=-half;
+    camera.updateProjectionMatrix();
+  },[outputResolution.width,outputResolution.height,mode]);
+
+  useEffect(()=>{
+    rebuildCleanOutput(cleanGroupRef.current,layers,resolveLayerTexture);
+  },[layers,resolveLayerTexture]);
 
   // Update INPUT background frame mesh
   useEffect(() => {
@@ -478,6 +528,15 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
     const shouldRenderGuides = showGuides && !isRecordingState && !isUIHidden;
     const zoom = cameraRef.current?.zoom || 1.0;
+    if (mode === 'OUTPUT' && shouldRenderGuides) {
+      const b=outputBounds(outputResolution);
+      const outline = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(-b.halfWidth,b.halfHeight,15),new THREE.Vector3(b.halfWidth,b.halfHeight,15),
+        new THREE.Vector3(b.halfWidth,-b.halfHeight,15),new THREE.Vector3(-b.halfWidth,-b.halfHeight,15)
+      ]);
+      const material=new THREE.LineBasicMaterial({color:0x64748b,transparent:true,opacity:.85,depthTest:false});
+      const line=new THREE.LineLoop(outline,material);line.renderOrder=1001;guideGroupRef.current.add(line);
+    }
 
     layers.forEach((layer, layerIdx) => {
       if (layer.visible === false) return;
@@ -754,80 +813,76 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       ring.renderOrder = 1100;
       guideGroupRef.current.add(ring);
     }
-  }, [layers, activeLayerId, mode, showGuides, resolveLayerTexture, isRecordingState, isUIHidden, zoomPercent]);
+  }, [layers, activeLayerId, mode, showGuides, resolveLayerTexture, isRecordingState, isUIHidden, zoomPercent, outputResolution.width, outputResolution.height]);
 
-  // Export Clean PNG Screenshot (zero guides/UI)
+  // Exact output pixels, independent of the editor camera, UI and current Input/Output mode.
+  const makeCaptureRenderer = (resolution: OutputResolution) => {
+    const r = new THREE.WebGLRenderer({antialias: !detectSoftwareWebGL(),alpha:false,preserveDrawingBuffer:true});
+    r.outputColorSpace=THREE.SRGBColorSpace;
+    r.setPixelRatio(1);
+    r.setSize(resolution.width,resolution.height,false);
+    if (r.domElement.width !== resolution.width || r.domElement.height !== resolution.height) {
+      r.dispose(); throw new Error('Requested output resolution is unavailable.');
+    }
+    return r;
+  };
   useEffect(() => {
     exportImageTriggerRef.current = () => {
-      if (!rendererRef.current || !sceneRef.current || !cameraRef.current) return;
-      const prevGuideVis = guideGroupRef.current.visible;
-      guideGroupRef.current.visible = false;
-      rendererRef.current.render(sceneRef.current, cameraRef.current);
-      const dataURL = rendererRef.current.domElement.toDataURL('image/png');
-      guideGroupRef.current.visible = prevGuideVis;
-      rendererRef.current.render(sceneRef.current, cameraRef.current);
-
-      const a = document.createElement('a');
-      a.href = dataURL;
-      a.download = `MR_Mapping_${Date.now()}.png`;
-      a.click();
-      onNotify('Saved clean PNG snapshot (guides hidden)', 'success');
+      const resolution=outputResolutionRef.current;
+      let capture: THREE.WebGLRenderer | null = null;
+      try {
+        capture=makeCaptureRenderer(resolution);
+        capture.render(cleanSceneRef.current,createOutputCamera(resolution));
+        const blobSource=capture.domElement.toDataURL('image/png');
+        if (!blobSource.startsWith('data:image/png')) throw new Error('PNG capture failed');
+        const a=document.createElement('a');a.href=blobSource;
+        a.download=`MR_Mapping_${resolution.width}x${resolution.height}_${Date.now()}.png`;a.click();
+        onNotify(`Saved clean PNG · ${resolution.width} × ${resolution.height}`,'success');
+      } catch (err) {
+        console.error('Output PNG export failed:',err);onNotify('Could not export that output resolution. Try a smaller frame.','error');
+      } finally {capture?.dispose();capture?.forceContextLoss();}
     };
-  }, [exportImageTriggerRef, onNotify]);
+  }, [exportImageTriggerRef,onNotify]);
 
-  // Export Clean Video Recording (guides hidden automatically)
+  // Fixed-size clean capture renderer is separate from editor zoom/pan and stays fixed while recording.
   useEffect(() => {
     recordTriggerRef.current = () => {
       if (!rendererRef.current) return;
-
       if (!isRecordingState) {
-        if (typeof MediaRecorder === 'undefined') {
-          onNotify('Video recording is not supported in this browser.', 'error');
-          return;
+        if (typeof MediaRecorder === 'undefined' || !HTMLCanvasElement.prototype.captureStream) {
+          onNotify('Video recording is not supported in this browser.','error');return;
         }
-        recordedChunksRef.current = [];
-        const canvas = rendererRef.current.domElement;
-        const stream = canvas.captureStream(60);
-
-        const types = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4'];
-        const mimeType = types.find((t) => MediaRecorder.isTypeSupported(t)) || 'video/webm';
-
+        const resolution={...outputResolutionRef.current};
+        const mp4=['video/mp4;codecs=avc1','video/mp4;codecs=avc1.42E01E','video/mp4'];
+        const webm=['video/webm;codecs=vp8','video/webm;codecs=vp9','video/webm'];
+        const mimeType=[...mp4,...webm].find(t=>MediaRecorder.isTypeSupported(t));
+        let stream:MediaStream | null=null;
         try {
-          const mr = new MediaRecorder(stream, { mimeType });
-          mr.ondataavailable = (e) => {
-            if (e.data.size > 0) recordedChunksRef.current.push(e.data);
+          recordedChunksRef.current=[];
+          const capture=makeCaptureRenderer(resolution);
+          recordingRendererRef.current=capture;
+          recordingCameraRef.current=createOutputCamera(resolution);
+          capture.render(cleanSceneRef.current,recordingCameraRef.current);
+          stream=capture.domElement.captureStream(resolution.width*resolution.height>1920*1080?30:60);
+          const mr=mimeType?new MediaRecorder(stream,{mimeType}):new MediaRecorder(stream);
+          const stopTracks=()=>stream?.getTracks().forEach(t=>t.stop());
+          const cleanup=()=>{stopTracks();capture.dispose();capture.forceContextLoss();recordingRendererRef.current=null;recordingCameraRef.current=null;mediaRecorderRef.current=null;setIsRecordingState(false);onRecordStatusChange(false);};
+          mr.ondataavailable=e=>{if(e.data.size>0)recordedChunksRef.current.push(e.data)};
+          mr.onerror=()=>{cleanup();onNotify('Video recording interrupted. Try a smaller resolution.','error');};
+          mr.onstop=()=>{
+            const type=mr.mimeType||mimeType||'video/webm';const blob=new Blob(recordedChunksRef.current,{type});
+            if(blob.size){const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`MR_Mapping_${resolution.width}x${resolution.height}_${Date.now()}.${type.includes('mp4')?'mp4':'webm'}`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);onNotify(type.includes('mp4')?'Clean MP4 saved':'Clean WebM saved · use MP4 if your projector requires it','success');}
+            cleanup();
           };
-          mr.onstop = () => {
-            const blob = new Blob(recordedChunksRef.current, { type: mimeType });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
-            a.download = `MR_Mapping_Record_${Date.now()}.${ext}`;
-            a.click();
-            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-            onNotify('Video saved (guides & UI hidden during recording)', 'success');
-          };
-
-          mr.start();
-          mediaRecorderRef.current = mr;
-          setIsRecordingState(true);
-          onRecordStatusChange(true);
-          onNotify('Recording clean output (UI & guides hidden)', 'info');
-        } catch (err) {
-          console.error('Video recording failed:', err);
-          onNotify('Could not start video recording.', 'error');
+          mr.start();mediaRecorderRef.current=mr;setIsRecordingState(true);onRecordStatusChange(true);
+          onNotify(`Recording ${resolution.width} × ${resolution.height}`,'info');
+        }catch(err){
+          stream?.getTracks().forEach(t=>t.stop());recordingRendererRef.current?.dispose();recordingRendererRef.current?.forceContextLoss();recordingRendererRef.current=null;recordingCameraRef.current=null;
+          console.error('Output recording failed:',err);onNotify('Could not start recording. Try a smaller resolution.','error');
         }
-      } else {
-        if (mediaRecorderRef.current) {
-          mediaRecorderRef.current.stop();
-          mediaRecorderRef.current = null;
-        }
-        setIsRecordingState(false);
-        onRecordStatusChange(false);
-      }
+      } else if(mediaRecorderRef.current?.state === 'recording') mediaRecorderRef.current.stop();
     };
-  }, [isRecordingState, onRecordStatusChange, onNotify, recordTriggerRef]);
+  }, [isRecordingState,onRecordStatusChange,onNotify,recordTriggerRef]);
 
   // Nudge selected node(s)
   const handleNudgePoint = useCallback(
@@ -1273,8 +1328,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     if (dragPartRef.current === 'pan') {
       if (cameraRef.current) {
         const aspect = containerSize.w / Math.max(1, containerSize.h);
-        const worldW = (20 * aspect) / cameraRef.current.zoom;
-        const worldH = 20 / cameraRef.current.zoom;
+        const worldW = (cameraRef.current.right-cameraRef.current.left) / cameraRef.current.zoom;
+        const worldH = (cameraRef.current.top-cameraRef.current.bottom) / cameraRef.current.zoom;
         cameraRef.current.position.x -= ((ndc.x - panStartRef.current.x) * worldW) / 2;
         cameraRef.current.position.y -= ((ndc.y - panStartRef.current.y) * worldH) / 2;
         panStartRef.current.copy(ndc);
@@ -1600,8 +1655,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
       const rect = containerRef.current.getBoundingClientRect();
       const aspect = rect.width / Math.max(1, rect.height);
-      const worldW = (20 * aspect) / cameraRef.current.zoom;
-      const worldH = 20 / cameraRef.current.zoom;
+      const worldW = (cameraRef.current.right-cameraRef.current.left) / cameraRef.current.zoom;
+      const worldH = (cameraRef.current.top-cameraRef.current.bottom) / cameraRef.current.zoom;
       cameraRef.current.position.x -= ((midX - touchGestureRef.current.prevMidX) / rect.width) * worldW;
       cameraRef.current.position.y += ((midY - touchGestureRef.current.prevMidY) / rect.height) * worldH;
 
@@ -1708,6 +1763,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         </div>
       )}
 
+      {!isUIHidden && mode==='OUTPUT' && <div className="absolute bottom-3 left-3 z-20 px-2.5 py-2 rounded-md bg-[#111318]/90 border border-[#262A35] text-[11px] font-mono text-[#94A3B8] pointer-events-none">OUTPUT {outputResolution.width} × {outputResolution.height}</div>}
       {/* Bottom-right compact zoom & snap bar */}
       {!isUIHidden && (
         <div

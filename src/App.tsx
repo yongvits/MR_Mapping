@@ -1,14 +1,16 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Eye } from 'lucide-react';
-import { AppMode, BlendMode, LayerData, MediaItem, MediaMeta, PlaybackState, ProjectData, ToastMessage } from './types';
+import { AppMode, BlendMode, LayerData, MediaItem, MediaMeta, OutputResolution, PlaybackState, ProjectData, ToastMessage } from './types';
 import { ViewportCanvas } from './components/ViewportCanvas';
 import { HeaderBar } from './components/HeaderBar';
 import { Sidebar } from './components/Sidebar';
 import { StartOverlay } from './components/StartOverlay';
 import { ProjectorView } from './components/ProjectorView';
 import { ToastStack } from './components/ToastStack';
+import { RenderDialog } from './components/RenderDialog';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { base64ToBlob, DB, fileToBase64 } from './lib/indexedDB';
+import { DEFAULT_OUTPUT, normalizeOutput } from './lib/outputFrame';
 import { createVideoElement, ensureMediaTexture } from './lib/mediaUtils';
 
 const createDefaultPoints = () => [
@@ -36,6 +38,7 @@ function MappingStudio() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(() => window.innerWidth >= 900);
   const [isRecording, setIsRecording] = useState(false);
   const [isUIHidden, setIsUIHidden] = useState(false);
+  const [renderDialogOpen,setRenderDialogOpen]=useState(false);
 
   // Layers & Media
   const [layers, setLayers] = useState<LayerData[]>([]);
@@ -43,6 +46,16 @@ function MappingStudio() {
   const [layerCounter, setLayerCounter] = useState(1);
   const [mediaPool, setMediaPool] = useState<Record<string, MediaItem>>({});
   const [isCheckerActive, setIsCheckerActive] = useState(false);
+  const [outputResolution, setOutputResolution] = useState<OutputResolution>({...DEFAULT_OUTPUT});
+  const outputResolutionRef = useRef(outputResolution);
+  const checkerRef = useRef(false);
+  outputResolutionRef.current = outputResolution;
+  checkerRef.current = isCheckerActive;
+  const restoreResolution = (value: unknown) => {
+    const normalized = normalizeOutput(value);
+    outputResolutionRef.current = normalized;
+    setOutputResolution(normalized);
+  };
 
   // History flags for button state
   const [canUndo, setCanUndo] = useState(false);
@@ -83,6 +96,7 @@ function MappingStudio() {
   const recordTriggerRef = useRef<(() => void) | null>(null);
   const exportImageTriggerRef = useRef<(() => void) | null>(null);
   const channelRef = useRef<BroadcastChannel | null>(null);
+  const savePromiseRef = useRef<Promise<void>>(Promise.resolve());
 
   const syncHistoryFlags = useCallback(() => {
     setCanUndo(historyStackRef.current.length > 1);
@@ -113,7 +127,8 @@ function MappingStudio() {
       snapPool: Record<string, MediaItem>
     ) => {
       const data: ProjectData = {
-        version: '2.0',
+        version: '2.1',
+        outputResolution: outputResolutionRef.current,
         layerCounter: snapCounter,
         activeId: snapActiveId,
         layers: snapLayers,
@@ -124,7 +139,8 @@ function MappingStudio() {
       Object.values(snapPool).forEach((m) => {
         if (m.blob) filesObj[m.id] = m.blob;
       });
-      DB.save(str, filesObj).catch((err) => console.error('Auto-save failed:', err));
+      savePromiseRef.current = savePromiseRef.current.catch(()=>{}).then(()=>DB.save(str, filesObj));
+      savePromiseRef.current.catch(err=>console.error('Auto-save failed:',err));
       return str;
     },
     [buildMediaMeta]
@@ -137,7 +153,8 @@ function MappingStudio() {
       const targetPool = overridePool ?? mediaPoolRef.current;
       if (full) {
         persistSnapshot(targetLayers, activeLayerIdRef.current, layerCounterRef.current, targetPool);
-        channelRef.current.postMessage({ type: 'sync_full_reload' });
+        const state = {layers:targetLayers, outputResolution:outputResolutionRef.current, checkerActive:checkerRef.current};
+        savePromiseRef.current.then(()=>channelRef.current?.postMessage({type:'sync_full_reload',state})).catch(()=>{});
       } else {
         channelRef.current.postMessage({
           type: 'sync_fast',
@@ -145,6 +162,8 @@ function MappingStudio() {
             layers: targetLayers,
             layerCounter: layerCounterRef.current,
             activeId: activeLayerIdRef.current,
+            outputResolution: outputResolutionRef.current,
+            checkerActive: checkerRef.current,
           },
         });
       }
@@ -208,6 +227,7 @@ function MappingStudio() {
     if (historyStackRef.current.length <= 1) return;
     redoStackRef.current.push(historyStackRef.current.pop()!);
     const prev: ProjectData = JSON.parse(historyStackRef.current[historyStackRef.current.length - 1]);
+    restoreResolution(prev.outputResolution);
     setLayers(prev.layers);
     setActiveLayerId(prev.activeId);
     setLayerCounter(prev.layerCounter);
@@ -220,6 +240,7 @@ function MappingStudio() {
     const nextStr = redoStackRef.current.pop()!;
     historyStackRef.current.push(nextStr);
     const next: ProjectData = JSON.parse(nextStr);
+    restoreResolution(next.outputResolution);
     setLayers(next.layers);
     setActiveLayerId(next.activeId);
     setLayerCounter(next.layerCounter);
@@ -228,6 +249,7 @@ function MappingStudio() {
   }, [broadcastSync, syncHistoryFlags]);
 
   const initDefaultLayer = useCallback(() => {
+    restoreResolution(DEFAULT_OUTPUT);
     const defaultLayer: LayerData = {
       id: 1,
       name: 'Screen 1',
@@ -265,6 +287,7 @@ function MappingStudio() {
       if (saved && saved.data) {
         try {
           const data: ProjectData = JSON.parse(saved.data);
+          restoreResolution(data.outputResolution);
           const restoredLayers = data.layers || [];
           const restoredCounter = data.layerCounter || restoredLayers.length + 1;
           const restoredActive = data.activeId ?? (restoredLayers[0]?.id ?? null);
@@ -727,7 +750,8 @@ function MappingStudio() {
   const handleSaveProject = async () => {
     try {
       const data: ProjectData = {
-        version: '2.0',
+        version: '2.1',
+        outputResolution: outputResolutionRef.current,
         layerCounter: layerCounterRef.current,
         activeId: activeLayerIdRef.current,
         layers: layersRef.current,
@@ -812,6 +836,7 @@ function MappingStudio() {
           }
         });
 
+        restoreResolution(parsed.outputResolution);
         const nextLayers: LayerData[] = parsed.layers;
         const nextCounter = parsed.layerCounter || nextLayers.length + 1;
         const nextActive = parsed.activeId ?? (nextLayers[0]?.id ?? null);
@@ -838,6 +863,22 @@ function MappingStudio() {
       broadcastSync(true, []);
       notify('Workspace reset to default', 'info');
     });
+  };
+
+  const handleOutputResolution = (value: OutputResolution) => {
+    if (isRecording) return;
+    const normalized = normalizeOutput(value);
+    if (normalized.width === outputResolutionRef.current.width && normalized.height === outputResolutionRef.current.height) return;
+    restoreResolution(normalized);
+    pushHistory(layersRef.current);
+    broadcastSync(false);
+    notify(`Output set to ${normalized.width} × ${normalized.height}`, 'success');
+  };
+
+  const handleToggleChecker = () => {
+    checkerRef.current = !checkerRef.current;
+    setIsCheckerActive(checkerRef.current);
+    broadcastSync(false);
   };
 
   const handleOpenProjector = () => {
@@ -889,6 +930,7 @@ function MappingStudio() {
       {!isUIHidden && (
         <HeaderBar
           mode={mode}
+          sidebarOpen={isSidebarOpen}
           setMode={setMode}
           showGuides={showGuides}
           setShowGuides={setShowGuides}
@@ -933,7 +975,11 @@ function MappingStudio() {
         onSelectGenerator={handleSelectGenerator}
         onSetLayerMedia={(layerId, mediaId) => handleSetLayerMedia(layerId, mediaId)}
         isCheckerActive={isCheckerActive}
-        onToggleChecker={() => setIsCheckerActive((prev) => !prev)}
+        onToggleChecker={handleToggleChecker}
+        outputResolution={outputResolution}
+        onOutputResolution={handleOutputResolution}
+        isRecording={isRecording}
+        onOpenRender={()=>setRenderDialogOpen(true)}
         onTogglePlayPauseAll={handleTogglePlayPauseAll}
         onToggleMuteAll={handleToggleMuteAll}
         onToggleMediaPlayPause={handleToggleMediaPlayPause}
@@ -943,7 +989,7 @@ function MappingStudio() {
         onClearAutoSave={() => setConfirmResetOpen(true)}
       />
 
-      <main className="w-full h-full">
+      <main className={`h-full ${isSidebarOpen && !isUIHidden ? "min-[1150px]:ml-[310px] min-[1150px]:w-[calc(100%_-_310px)] w-full" : "w-full"}`}>
         <ViewportCanvas
           mode={mode}
           showGuides={showGuides}
@@ -957,6 +1003,7 @@ function MappingStudio() {
           updateLayers={setLayers}
           mediaPool={mediaPool}
           isCheckerActive={isCheckerActive}
+          outputResolution={outputResolution}
           onRecordStatusChange={setIsRecording}
           recordTriggerRef={recordTriggerRef}
           exportImageTriggerRef={exportImageTriggerRef}
@@ -968,6 +1015,8 @@ function MappingStudio() {
           isUIHidden={isUIHidden}
         />
       </main>
+
+      {renderDialogOpen&&<RenderDialog resolution={outputResolution} layers={layers} mediaPool={mediaPool} checkerActive={isCheckerActive} activeId={activeLayerId} onClose={()=>setRenderDialogOpen(false)} onNotify={notify}/>}
 
       <ToastStack
         toasts={toasts}

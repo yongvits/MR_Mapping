@@ -15,6 +15,7 @@ import {
 import { AppMode } from '../types';
 
 interface HeaderBarProps {
+  sidebarOpen: boolean;
   mode: AppMode;
   setMode: (mode: AppMode) => void;
   showGuides: boolean;
@@ -38,6 +39,7 @@ interface HeaderBarProps {
 
 export const HeaderBar: React.FC<HeaderBarProps> = ({
   mode,
+  sidebarOpen,
   setMode,
   showGuides,
   setShowGuides,
@@ -58,7 +60,7 @@ export const HeaderBar: React.FC<HeaderBarProps> = ({
   onHideUI,
 }) => {
   return (
-    <header className="fixed top-0 left-0 right-0 z-30 flex items-center justify-between gap-2 p-2.5 sm:p-3 pointer-events-none">
+    <header className={`fixed top-0 left-0 right-0 z-30 flex items-center justify-between gap-2 p-2.5 sm:p-3 pointer-events-none ${sidebarOpen ? "min-[1150px]:left-[310px]" : ""}`}>
       {/* Zone 1: Drawer Toggle & History */}
       <div className="pointer-events-auto flex items-center gap-1 bg-[#111318] p-1 rounded-lg border border-[#262A35] shadow-xl shrink-0">
         <button

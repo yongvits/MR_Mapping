@@ -50,7 +50,10 @@ export interface MediaMeta {
   muted?: boolean;
 }
 
+export interface OutputResolution { width: number; height: number; }
+
 export interface ProjectData {
+  outputResolution?: OutputResolution;
   version: string;
   layerCounter: number;
   activeId: number | null;
@@ -69,6 +72,8 @@ export interface BroadcastMsg {
   type: 'sync_full_reload' | 'sync_fast' | 'playback_states' | 'request_sync';
   state?: {
     layers: LayerData[];
+    outputResolution?: OutputResolution;
+    checkerActive?: boolean;
     layerCounter: number;
     activeId: number | null;
   };
